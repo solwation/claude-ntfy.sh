@@ -4,9 +4,14 @@ set -euo pipefail
 # setup-claude-ntfy.sh — Install Claude Code ntfy.sh notification hook
 # Usage: bash ~/setup-claude-ntfy.sh --topic "my-topic" --token "tk_xxx" [--threshold 30] [--server "https://ntfy.sh"]
 
-VERSION="1.2.0"
+VERSION="1.2.1"
 
 HISTORY="$(cat << 'HISTEOF'
+1.2.1  2026-04-15  Cleaner title sanitisation
+  - Non-latin-1 chars in title (✓, ✅, emojis) are now STRIPPED rather than
+    replaced with '?' — no more "Verified ? hook handles" lock-screen noise
+  - Em/en dashes, smart quotes, and ellipsis in title mapped to ASCII equivalents
+  - Whitespace collapsed after stripping so no double-spaces remain
 1.2.0  2026-04-15  Less generic notifications + sent-log
   - Stop-event title now leads with the outcome (not "Claude done: project")
     Format: "Done: {project} - {outcome[:80]}" (ASCII-safe — urllib uses latin-1
@@ -542,10 +547,21 @@ try:
 
     # urllib encodes header values as latin-1 (U+0000–U+00FF). Anything outside
     # that range raises UnicodeEncodeError and the whole hook fails. The title
-    # goes in a header, so collapse non-latin-1 characters (e.g. emojis, em
-    # dashes, smart quotes from a project folder name) to ASCII '?' as a last
-    # resort. Body is sent in the request data as UTF-8 so it's unaffected.
-    title = title.encode("latin-1", errors="replace").decode("latin-1")
+    # goes in a header, so first map common punctuation (em/en dashes, smart
+    # quotes, ellipsis) to ASCII equivalents, then strip anything still outside
+    # latin-1 (e.g. ✓, ✅, emojis) rather than leaving '?' placeholders that
+    # look ugly on a phone lock screen. Collapse any whitespace the strip
+    # leaves behind. Body is sent as UTF-8 request data, so it's unaffected.
+    _title_punct_map = {
+        "\u2013": "-", "\u2014": "-",         # en/em dash
+        "\u2018": "'", "\u2019": "'",         # smart single quotes
+        "\u201c": '"', "\u201d": '"',         # smart double quotes
+        "\u2026": "...",                      # ellipsis
+    }
+    for _src, _dst in _title_punct_map.items():
+        title = title.replace(_src, _dst)
+    title = title.encode("latin-1", errors="ignore").decode("latin-1")
+    title = re.sub(r"\s+", " ", title).strip()
 
     # Send via urllib (keeps token in-process, not visible in ps/proc)
     req = urllib.request.Request(

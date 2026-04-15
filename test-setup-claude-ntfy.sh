@@ -705,7 +705,16 @@ with unittest.mock.patch("urllib.request.Request", MockRequest), \
 
     body = scrub_sensitive(body)
     title = scrub_sensitive(title)
-    title = title.encode("latin-1", errors="replace").decode("latin-1")
+    _title_punct_map = {
+        "\u2013": "-", "\u2014": "-",
+        "\u2018": "'", "\u2019": "'",
+        "\u201c": '"', "\u201d": '"',
+        "\u2026": "...",
+    }
+    for _src, _dst in _title_punct_map.items():
+        title = title.replace(_src, _dst)
+    title = title.encode("latin-1", errors="ignore").decode("latin-1")
+    title = re.sub(r"\s+", " ", title).strip()
 
     import urllib.request
     req = urllib.request.Request(
@@ -1127,6 +1136,43 @@ transcript=$(make_transcript "cap_fallback.jsonl" \
 output=$(run_python_hook "$transcript" 5)
 assert_contains "fallback text capitalized" "$output" "Refactor the login flow"
 assert_not_contains "fallback text not lowercase" "$output" "📋 refactor the"
+
+# ════════════════════════════════════════════════════════════════════
+# PART 16.5: LATIN-1 TITLE SANITISATION
+# ════════════════════════════════════════════════════════════════════
+section "Python — title latin-1 sanitisation"
+
+# 16d: Unicode checkmark in marker gets stripped from title (not replaced with '?')
+ts_old=$(ts_ago 60)
+transcript=$(make_transcript "latin1_check.jsonl" \
+  "{\"type\":\"user\",\"userType\":\"external\",\"timestamp\":\"$ts_old\",\"message\":{\"content\":\"run a smoke test\"}}" \
+  "{\"type\":\"assistant\",\"message\":{\"content\":[{\"type\":\"text\",\"text\":\"<!-- NTFY: smoke test | Verified ✓ hook handles U+2713 correctly -->\"}]}}")
+
+output=$(run_python_hook "$transcript" 5)
+assert_contains "body keeps unicode checkmark (UTF-8 safe)" "$output" "Verified ✓ hook handles"
+assert_contains "title drops the checkmark (not '?')" "$output" "Verified hook handles U+2713 correctly"
+assert_not_contains "title does not keep literal ✓" "$output" "- Verified ✓ hook"
+assert_not_contains "title does not contain '?' placeholder from replace" "$output" "Verified ? hook"
+
+# 16e: Em-dash in title mapped to ASCII hyphen
+transcript=$(make_transcript "latin1_emdash.jsonl" \
+  "{\"type\":\"user\",\"userType\":\"external\",\"timestamp\":\"$ts_old\",\"message\":{\"content\":\"build something\"}}" \
+  "{\"type\":\"assistant\",\"message\":{\"content\":[{\"type\":\"text\",\"text\":\"<!-- NTFY: build feature | Done — shipped to staging -->\"}]}}")
+
+output=$(run_python_hook "$transcript" 5)
+title_line=$(echo "$output" | grep "^TITLE:")
+assert_contains "em-dash in title mapped to ASCII hyphen" "$title_line" "Done - shipped"
+assert_not_contains "TITLE line does not contain em-dash" "$title_line" "—"
+assert_contains "body preserves em-dash (UTF-8 safe)" "$output" "✅ Done — shipped"
+
+# 16f: Emoji in title gets stripped
+transcript=$(make_transcript "latin1_emoji.jsonl" \
+  "{\"type\":\"user\",\"userType\":\"external\",\"timestamp\":\"$ts_old\",\"message\":{\"content\":\"celebrate\"}}" \
+  "{\"type\":\"assistant\",\"message\":{\"content\":[{\"type\":\"text\",\"text\":\"<!-- NTFY: celebrate | All tests pass 🎉 shipped -->\"}]}}")
+
+output=$(run_python_hook "$transcript" 5)
+assert_contains "title with emoji stripped and whitespace collapsed" "$output" "All tests pass shipped"
+assert_not_contains "title does not keep emoji replacement '?'" "$output" "pass ? shipped"
 
 # ════════════════════════════════════════════════════════════════════
 # PART 17: FALLBACK WITH ASSISTANT TEXT EXTRACTION
