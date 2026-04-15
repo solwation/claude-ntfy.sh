@@ -4,9 +4,21 @@ set -euo pipefail
 # setup-claude-ntfy.sh — Install Claude Code ntfy.sh notification hook
 # Usage: bash ~/setup-claude-ntfy.sh --topic "my-topic" --token "tk_xxx" [--threshold 30] [--server "https://ntfy.sh"]
 
-VERSION="1.1.0"
+VERSION="1.2.0"
 
 HISTORY="$(cat << 'HISTEOF'
+1.2.0  2026-04-15  Less generic notifications + sent-log
+  - Stop-event title now leads with the outcome (not "Claude done: project")
+    Format: "Done: {project} - {outcome[:80]}" (ASCII-safe — urllib uses latin-1
+    for HTTP header values, so non-ASCII characters in the title would crash)
+  - Body drops the task line when it just echoes the user prompt (similarity >= 0.7)
+  - Fallback (no NTFY marker) synthesises outcome from edited files / Bash commands
+    instead of echoing the user prompt as the task
+  - Append-only ~/.claude/hooks/ntfy-sent.log of every notification sent
+  - New --trim-log [N] flag (default 1000) to trim the log on demand
+  - UserPromptSubmit reminder switched to JSON additionalContext with anti-pattern
+  - CLAUDE.md instruction strengthened with bad/good marker examples
+  - Defensive latin-1 sanitiser on title (replaces stray emojis/unicode with '?')
 1.1.0  2026-04-07  Smarter fallback + prompt reminder for NTFY markers
   - Fallback notification now extracts last assistant text as outcome summary
   - New UserPromptSubmit hook reminds Claude to include NTFY markers each turn
@@ -47,6 +59,8 @@ Options:
   --idle              Enable Notification hook (idle/waiting-for-input alerts, off by default)
   --no-permission     Disable PermissionRequest hook (tool permission alerts)
   --no-remind         Disable UserPromptSubmit reminder (NTFY marker reminder each turn)
+  --trim-log [N]      Trim ~/.claude/hooks/ntfy-sent.log to last N lines (default 1000) and exit.
+                      Does not require --topic/--token. Use this occasionally if the log gets large.
   --help              Show this help message
   --version           Show version number
   --history           Show full release history
@@ -80,6 +94,7 @@ SERVER="https://ntfy.sh"
 NOTIFY_IDLE=false
 NOTIFY_PERMISSION=true
 NOTIFY_REMIND=true
+TRIM_LOG=""   # if non-empty, run trim-log mode and exit (value is N, lines to keep)
 
 require_value() { if [[ $# -lt 2 ]]; then echo "Error: $1 requires a value" >&2; exit 1; fi; }
 
@@ -96,6 +111,14 @@ while [[ $# -gt 0 ]]; do
     --no-idle)       NOTIFY_IDLE=false;    shift ;;
     --no-permission) NOTIFY_PERMISSION=false; shift ;;
     --no-remind)     NOTIFY_REMIND=false;     shift ;;
+    --trim-log)
+      # Optional numeric argument; default 1000
+      if [[ $# -ge 2 && "$2" =~ ^[0-9]+$ ]]; then
+        TRIM_LOG="$2"; shift 2
+      else
+        TRIM_LOG="1000"; shift
+      fi
+      ;;
     *)
       echo "Unknown option: $1" >&2
       echo "Run '$0 --help' for usage." >&2
@@ -103,6 +126,21 @@ while [[ $# -gt 0 ]]; do
       ;;
   esac
 done
+
+# ── --trim-log mode (early exit, no setup required) ────────────────
+if [[ -n "$TRIM_LOG" ]]; then
+  LOG_PATH="$HOME/.claude/hooks/ntfy-sent.log"
+  if [[ ! -f "$LOG_PATH" ]]; then
+    echo "No log file at $LOG_PATH — nothing to trim."
+    exit 0
+  fi
+  BEFORE=$(wc -l < "$LOG_PATH" | tr -d ' ')
+  TMP="${LOG_PATH}.trim.tmp"
+  tail -n "$TRIM_LOG" "$LOG_PATH" > "$TMP" && mv "$TMP" "$LOG_PATH"
+  AFTER=$(wc -l < "$LOG_PATH" | tr -d ' ')
+  echo "✓ Trimmed $LOG_PATH: $BEFORE → $AFTER lines (kept last $TRIM_LOG)"
+  exit 0
+fi
 
 if [[ -z "$TOPIC" ]]; then
   echo "Error: --topic is required" >&2
@@ -200,6 +238,7 @@ import json
 import socket
 import os
 import re
+import difflib
 import urllib.request
 from datetime import datetime, timezone
 
@@ -307,10 +346,15 @@ try:
     if duration_secs < threshold:
         sys.exit(0)
 
-    # Count tool usage, find NTFY summary, and track last assistant text
+    # Count tool usage, find NTFY summary, track last assistant text,
+    # and collect concrete artifacts (edited file basenames, first Bash cmd)
+    # so the no-marker fallback can synthesise a real outcome instead of
+    # echoing the user's prompt back.
     tool_counts = {}
     ntfy_summary = None
     last_assistant_text = ""
+    edited_basenames = []   # ordered, deduped basenames of files Edit/Write/NotebookEdit touched
+    first_bash_desc = ""    # short description / command of the first Bash call
     for entry in entries[last_user_idx + 1:]:
         if entry.get("type") == "assistant":
             message = entry.get("message", {})
@@ -321,6 +365,20 @@ try:
                         if block.get("type") == "tool_use":
                             tool_name = block.get("name", "unknown")
                             tool_counts[tool_name] = tool_counts.get(tool_name, 0) + 1
+                            tool_input = block.get("input", {}) or {}
+                            if tool_name in ("Edit", "Write", "NotebookEdit"):
+                                path = (tool_input.get("file_path")
+                                        or tool_input.get("notebook_path")
+                                        or "")
+                                if path:
+                                    base = os.path.basename(path)
+                                    if base and base not in edited_basenames:
+                                        edited_basenames.append(base)
+                            elif tool_name == "Bash" and not first_bash_desc:
+                                desc = (tool_input.get("description")
+                                        or tool_input.get("command", ""))
+                                if desc:
+                                    first_bash_desc = str(desc).splitlines()[0][:80]
                         elif block.get("type") == "text":
                             text = block.get("text", "").strip()
                             # Look for <!-- NTFY: ... --> marker
@@ -390,29 +448,46 @@ try:
                 tool_parts.append(f"{count} {tool}")
         tool_summary = " · ".join(tool_parts) if tool_parts else "no tool usage"
 
-        if ntfy_summary and "|" in ntfy_summary:
-            task_part, outcome_part = ntfy_summary.split("|", 1)
-            task_part = task_part.strip()
-            outcome_part = outcome_part.strip()
-            if task_part:
-                task_part = task_part[0].upper() + task_part[1:]
-            if outcome_part:
-                outcome_part = outcome_part[0].upper() + outcome_part[1:]
-            title = f"Claude done: {project_name} ({duration_str})"
-            body = f"📋 {task_part}\n✅ {outcome_part}\n🔧 {tool_summary} · 💻 {hostname}"
-        else:
-            # Fallback: user message as task + last assistant text as outcome
-            task_text = last_user_msg[:200].replace("\n", " ").strip()
-            if task_text:
-                task_text = task_text[0].upper() + task_text[1:]
-            if len(last_user_msg) > 200:
-                task_text += "..."
-            title = f"Claude done: {project_name} ({duration_str})"
+        def _norm(s):
+            return re.sub(r'\s+', ' ', s.lower().strip())[:200]
 
-            if last_assistant_text:
-                # Extract a meaningful tail from the last assistant text
+        def _capfirst(s):
+            return s[0].upper() + s[1:] if s else s
+
+        # ── Determine task_part (may be dropped if redundant) and outcome_part ──
+        task_part = ""
+        outcome_part = ""
+        had_marker = False
+        used_fallback = False
+
+        if ntfy_summary and "|" in ntfy_summary:
+            had_marker = True
+            tp, op = ntfy_summary.split("|", 1)
+            task_part = _capfirst(tp.strip())
+            outcome_part = _capfirst(op.strip())
+        else:
+            used_fallback = True
+            # Task: capitalised, truncated user prompt (kept for body context if not redundant)
+            t = last_user_msg[:200].replace("\n", " ").strip()
+            task_part = _capfirst(t) + ("..." if len(last_user_msg) > 200 else "")
+
+            # Outcome: prefer concrete artifacts from tool usage over assistant prose
+            if edited_basenames:
+                shown = edited_basenames[:3]
+                more = len(edited_basenames) - len(shown)
+                files_str = ", ".join(shown) + (f" (+{more} more)" if more > 0 else "")
+                noun = "file" if len(edited_basenames) == 1 else "files"
+                outcome_part = f"Touched {len(edited_basenames)} {noun}: {files_str}"
+            elif tool_counts.get("Bash", 0) > 0:
+                n = tool_counts["Bash"]
+                noun = "command" if n == 1 else "commands"
+                if first_bash_desc:
+                    outcome_part = f"Ran {n} {noun} ({first_bash_desc})"
+                else:
+                    outcome_part = f"Ran {n} {noun}"
+            elif last_assistant_text:
+                # Last-assistant-text tail with sentence-boundary hint
                 outcome = last_assistant_text[-300:].replace("\n", " ").strip()
-                # Try to start at a sentence boundary
                 for sep in ['. ', '! ', '— ', '; ']:
                     idx = outcome.rfind(sep)
                     if 0 < idx < len(outcome) - 20:
@@ -420,16 +495,57 @@ try:
                         break
                 if len(outcome) > 200:
                     outcome = outcome[:200] + "..."
-                if outcome:
-                    outcome = outcome[0].upper() + outcome[1:]
-                body = f"📋 {task_text}\n✅ {outcome}\n🔧 {tool_summary} · 💻 {hostname}"
-            else:
-                body = f"📋 {task_text}\n🔧 {tool_summary} · 💻 {hostname}"
+                outcome_part = _capfirst(outcome)
+
+        # ── Build title: outcome-first (lock-screen value) ──
+        # NOTE: HTTP header values are encoded as latin-1 by urllib, so the title
+        # must avoid characters outside U+0000–U+00FF (e.g. ✓ U+2713, — U+2014, ✅
+        # U+2705 all fail). Body is sent UTF-8 in the request data, so emojis are
+        # safe there. We use ASCII-friendly separators in the title and run a
+        # defensive sanitiser before sending (see latin1_safe below).
+        if outcome_part:
+            # Truncate at a word boundary near 80 chars for the title
+            title_outcome = outcome_part[:80]
+            if len(outcome_part) > 80:
+                cut = title_outcome.rfind(" ")
+                if cut > 40:
+                    title_outcome = title_outcome[:cut]
+                title_outcome = title_outcome.rstrip(" ,.;:") + "..."
+            title = f"Done: {project_name} - {title_outcome}"
+        else:
+            # Nothing useful to lead with — preserve old format
+            title = f"Claude done: {project_name} ({duration_str})"
+
+        # ── Build body: drop task line when it just echoes the user's prompt ──
+        body_lines = []
+
+        # Task echo suppression — only when we actually have an outcome to carry the body
+        drop_task = False
+        if task_part and outcome_part and last_user_msg:
+            ratio = difflib.SequenceMatcher(
+                None, _norm(task_part), _norm(last_user_msg)
+            ).ratio()
+            if ratio >= 0.7:
+                drop_task = True
+
+        if task_part and not drop_task:
+            body_lines.append(f"📋 {task_part}")
+        if outcome_part:
+            body_lines.append(f"✅ {outcome_part}")
+        body_lines.append(f"🔧 {tool_summary} · ⏱ {duration_str} · 💻 {hostname}")
+        body = "\n".join(body_lines)
         tags = "robot,white_check_mark"
 
     # Scrub sensitive data before sending
     body = scrub_sensitive(body)
     title = scrub_sensitive(title)
+
+    # urllib encodes header values as latin-1 (U+0000–U+00FF). Anything outside
+    # that range raises UnicodeEncodeError and the whole hook fails. The title
+    # goes in a header, so collapse non-latin-1 characters (e.g. emojis, em
+    # dashes, smart quotes from a project folder name) to ASCII '?' as a last
+    # resort. Body is sent in the request data as UTF-8 so it's unaffected.
+    title = title.encode("latin-1", errors="replace").decode("latin-1")
 
     # Send via urllib (keeps token in-process, not visible in ps/proc)
     req = urllib.request.Request(
@@ -443,6 +559,26 @@ try:
         method="POST",
     )
     urllib.request.urlopen(req, timeout=15)
+
+    # Append-only sent-log for later auditability. Best-effort — never fail the hook.
+    # Trim with `bash setup-claude-ntfy.sh --trim-log [N]` when it grows large.
+    try:
+        sent_log = os.path.expanduser("~/.claude/hooks/ntfy-sent.log")
+        record = {
+            "ts": datetime.now(timezone.utc).isoformat(),
+            "event": hook_event,
+            "project": project_name,
+            "duration_s": int(duration_secs),
+            "title": title,
+            "body": body,
+        }
+        if hook_event == "Stop":
+            record["had_marker"] = bool(had_marker)
+            record["used_fallback"] = bool(used_fallback)
+        with open(sent_log, "a") as lf:
+            lf.write(json.dumps(record, ensure_ascii=False) + "\n")
+    except Exception as _e:
+        log_error(f"sent-log append failed: {_e}")
 
 except Exception as e:
     log_error(f"Hook error: {e}")
@@ -533,10 +669,24 @@ upsert_hook("Notification", {
 # PermissionRequest — no matcher (fires for all tools)
 upsert_hook("PermissionRequest", {"hooks": [base_hook]}, notify_permission)
 
-# UserPromptSubmit — reminder to include NTFY marker (prevents forgetting in long sessions)
+# UserPromptSubmit — reminder to include NTFY marker (prevents forgetting in long sessions).
+# Uses Claude Code's hookSpecificOutput.additionalContext channel: stronger than a plain echo
+# because Claude reliably ingests it as context for the upcoming response.
+import shlex as _shlex
+_remind_payload = {
+    "hookSpecificOutput": {
+        "hookEventName": "UserPromptSubmit",
+        "additionalContext": (
+            "Reminder for the notification hook: end your response with a marker like "
+            "<!-- NTFY: 3-6 word task | concrete outcome (files changed, counts, command names) -->. "
+            "The outcome MUST describe what you actually did (e.g. file paths, function names, test counts) "
+            "— do NOT restate the user's request or write 'as requested' / 'done'."
+        ),
+    }
+}
 remind_hook = {
     "type": "command",
-    "command": "echo 'End response with: <!-- NTFY: task | outcome -->'",
+    "command": "printf '%s' " + _shlex.quote(json.dumps(_remind_payload)),
     "timeout": 5
 }
 upsert_hook("UserPromptSubmit", {"hooks": [remind_hook]}, notify_remind)
@@ -555,10 +705,18 @@ NTFY_END='# END NTFY HOOK'
 NTFY_BLOCK="$NTFY_BEGIN
 REQUIRED — Every response MUST end with this exact format (parsed by notification hook, never shown to user):
 
-<!-- NTFY: task summary | outcome with file names, function names, counts, specifics -->
+<!-- NTFY: task | outcome -->
 
-Example: <!-- NTFY: fix failing auth tests | Fixed 3 tests in auth/validate.ts — added null check in validateToken(), updated test fixtures to cover edge case -->
-Example: <!-- NTFY: add dark mode toggle | Added toggle component to settings page with localStorage persistence, updated theme context provider, all 12 tests pass -->
+Rules (these directly determine what shows up on the user's phone lock screen):
+- task: a short 3–6 word LABEL of the work. Not a sentence. Not a restatement of the user's request.
+- outcome: what you ACTUALLY DID — concrete files, function names, counts, command names, commit hashes. NOT a restatement of the request, NOT 'as requested', NOT 'done'.
+- The outcome leads the notification title, so make it specific enough that the user knows what changed without opening their phone.
+
+Bad:  <!-- NTFY: refresh the contributor cache | refreshing the contributor cache as requested -->
+Bad:  <!-- NTFY: fix the bug | Fixed the bug -->
+Good: <!-- NTFY: refresh contributor cache | Ran update-contributors.sh, added 4 entries to .contributors.json, committed as a1b2c3d -->
+Good: <!-- NTFY: fix failing auth tests | Fixed 3 tests in auth/validate.ts — added null check in validateToken(), updated test fixtures to cover edge case -->
+Good: <!-- NTFY: add dark mode toggle | Added toggle component to settings page with localStorage persistence, updated theme context provider, all 12 tests pass -->
 
 SECURITY: Never include passwords, API keys, tokens, secrets, or credentials in the NTFY line.
 $NTFY_END"

@@ -12,6 +12,7 @@ Single bash script (`setup-claude-ntfy.sh`) that installs Claude Code hooks for 
 bash setup-claude-ntfy.sh --topic "my-topic" --token "tk_xxx" [--threshold 30] [--server "https://ntfy.sh"] [--idle] [--no-permission] [--no-remind]
 bash setup-claude-ntfy.sh --version
 bash setup-claude-ntfy.sh --history
+bash setup-claude-ntfy.sh --trim-log [N]   # one-shot: trim ~/.claude/hooks/ntfy-sent.log to last N (default 1000)
 ```
 
 ## Architecture
@@ -23,11 +24,12 @@ The script performs four operations in sequence:
 2. **Hook script generation** — Creates `~/.claude/hooks/ntfy-notify.sh` with a two-layer design:
    - **Bash layer**: Reads JSON from stdin (Claude Code hook input), extracts `transcript_path`, sources config, passes the full JSON input to Python.
    - **Embedded Python layer**: Parses `hook_event_name` from input to branch on event type. Shared logic: parses the JSONL transcript to find the last external user message, calculates task duration, checks against threshold. Per-event logic:
-     - **Stop**: Counts tool usage, extracts `<!-- NTFY: task | outcome -->` markers, sends detailed completion notification.
+     - **Stop**: Counts tool usage and collects edited file basenames + first Bash command from `tool_use` blocks. Extracts `<!-- NTFY: task | outcome -->` markers. Builds an **outcome-first title** (`Done: {project} - {outcome[:80]}` — ASCII-only because urllib encodes HTTP headers as latin-1) so phone lock screens show what changed, not "Claude done". Drops the `📋 task` body line when its similarity to the user's prompt is ≥ 0.7 (avoids the "the notification just echoes my prompt back" feel). Body is sent UTF-8 in the request data so emojis there are fine.
      - **Notification** (idle_prompt): Sends the `message` field from the hook input as-is.
      - **PermissionRequest**: Sends `tool_name` and description from `tool_input`.
+   - On every successful send, appends one JSON line to `~/.claude/hooks/ntfy-sent.log` (append-only — see `--trim-log` below).
 
-3. **Settings integration** — Merges hooks into `~/.claude/settings.json` under `hooks.Stop`, `hooks.Notification` (with `idle_prompt` matcher), `hooks.PermissionRequest`, and `hooks.UserPromptSubmit` (NTFY marker reminder). Idempotent — updates existing entries or appends new ones, removes disabled events. Hook runs async with 30s timeout.
+3. **Settings integration** — Merges hooks into `~/.claude/settings.json` under `hooks.Stop`, `hooks.Notification` (with `idle_prompt` matcher), `hooks.PermissionRequest`, and `hooks.UserPromptSubmit` (NTFY marker reminder, emitted as `hookSpecificOutput.additionalContext` JSON). Idempotent — updates existing entries or appends new ones, removes disabled events. Hook runs async with 30s timeout.
 
 4. **CLAUDE.md update** — Appends instructions to `~/.claude/CLAUDE.md` telling Claude to include `<!-- NTFY: ... -->` summary markers in responses.
 
@@ -35,12 +37,14 @@ The script performs four operations in sequence:
 
 - Hook always exits 0 on errors to avoid interrupting Claude Code.
 - Errors are logged to `~/.claude/hooks/ntfy-errors.log`.
+- Sent notifications are logged (one JSON line each) to `~/.claude/hooks/ntfy-sent.log`. Append-only — trim with `bash setup-claude-ntfy.sh --trim-log [N]` (default keeps last 1000) or ask Claude to do it occasionally.
 - Timestamps can be ISO strings or Unix epoch (ms or seconds).
-- Notification falls back to raw user message (truncated to 200 chars) when no NTFY marker is found.
+- **Outcome-first title**: when an outcome can be derived (from a marker, edited file basenames, or Bash commands), the title is `Done: {project} - {outcome[:80]}` instead of the legacy `Claude done: {project} ({duration})`. Title is ASCII-only — urllib encodes HTTP headers as latin-1, so a defensive `title.encode("latin-1", errors="replace")` runs before send. Duration moves to the body's tools line. The legacy title is kept only when no outcome is derivable.
+- **No-marker fallback synthesises outcome from tool usage**: prefers `Touched N files: a.ts, b.ts, c.ts (+M more)` from `Edit`/`Write`/`NotebookEdit` `file_path` inputs, falling back to `Ran N commands (...)` from `Bash`, and only then to the last assistant text tail. Avoids the "notification just echoes my prompt" failure mode.
+- **Task-line echo suppression**: if the marker's `task` is similar to the user's prompt (`difflib.SequenceMatcher` ratio ≥ 0.7), the `📋 task` body line is dropped — the body becomes outcome + tools only. In fallback mode the task IS the user prompt, so it's always dropped when an outcome is available.
 - Notification titles include the project folder name (from `cwd` in hook input) to identify which Claude session sent the notification.
 - Notification (idle_prompt) hook is disabled by default — it fires redundantly after Stop events. Enable with `--idle`.
-- UserPromptSubmit reminder hook is enabled by default — injects a one-line NTFY marker reminder each turn to prevent Claude from forgetting in long sessions. Disable with `--no-remind`.
-- When no NTFY marker is found, the fallback notification extracts the last assistant text as an outcome summary instead of only showing the raw user prompt.
+- UserPromptSubmit reminder hook is enabled by default — injects an NTFY marker reminder via `hookSpecificOutput.additionalContext` JSON (more reliably ingested than plain echo) each turn to prevent Claude from forgetting in long sessions. Disable with `--no-remind`.
 - The script is idempotent and safe to run multiple times.
 - Topic validation rejects short (<10 chars), common/obvious, and low-entropy names with a blocklist + entropy check. Weak-but-long topics get an interactive warning prompt.
 - Notification text is auto-capitalized: the first letter of both NTFY marker parts (task and outcome) and fallback user messages are uppercased before sending.

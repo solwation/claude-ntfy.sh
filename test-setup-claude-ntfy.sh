@@ -458,6 +458,7 @@ import json
 import os
 import socket
 import re
+import difflib
 from datetime import datetime, timezone, timedelta
 
 # --- Mock urllib to capture the request ---
@@ -576,6 +577,8 @@ with unittest.mock.patch("urllib.request.Request", MockRequest), \
     tool_counts = {}
     ntfy_summary = None
     last_assistant_text = ""
+    edited_basenames = []
+    first_bash_desc = ""
     for entry in entries[last_user_idx + 1:]:
         if entry.get("type") == "assistant":
             message = entry.get("message", {})
@@ -586,6 +589,20 @@ with unittest.mock.patch("urllib.request.Request", MockRequest), \
                         if block.get("type") == "tool_use":
                             tool_name = block.get("name", "unknown")
                             tool_counts[tool_name] = tool_counts.get(tool_name, 0) + 1
+                            tool_input = block.get("input", {}) or {}
+                            if tool_name in ("Edit", "Write", "NotebookEdit"):
+                                path = (tool_input.get("file_path")
+                                        or tool_input.get("notebook_path")
+                                        or "")
+                                if path:
+                                    base = os.path.basename(path)
+                                    if base and base not in edited_basenames:
+                                        edited_basenames.append(base)
+                            elif tool_name == "Bash" and not first_bash_desc:
+                                desc = (tool_input.get("description")
+                                        or tool_input.get("command", ""))
+                                if desc:
+                                    first_bash_desc = str(desc).splitlines()[0][:80]
                         elif block.get("type") == "text":
                             text = block.get("text", "").strip()
                             m = re.search(r'<!--\s*NTFY:\s*(.+?)\s*-->', text)
@@ -620,25 +637,37 @@ with unittest.mock.patch("urllib.request.Request", MockRequest), \
     hostname = socket.gethostname()
     cwd = "$cwd"
     project_name = os.path.basename(cwd) if cwd else hostname
-    if ntfy_summary and "|" in ntfy_summary:
-        task_part, outcome_part = ntfy_summary.split("|", 1)
-        task_part = task_part.strip()
-        outcome_part = outcome_part.strip()
-        if task_part:
-            task_part = task_part[0].upper() + task_part[1:]
-        if outcome_part:
-            outcome_part = outcome_part[0].upper() + outcome_part[1:]
-        title = f"Claude done: {project_name} ({duration_str})"
-        body = f"📋 {task_part}\n✅ {outcome_part}\n🔧 {tool_summary} · 💻 {hostname}"
-    else:
-        task_text = last_user_msg[:200].replace("\n", " ").strip()
-        if task_text:
-            task_text = task_text[0].upper() + task_text[1:]
-        if len(last_user_msg) > 200:
-            task_text += "..."
-        title = f"Claude done: {project_name} ({duration_str})"
 
-        if last_assistant_text:
+    def _norm(s):
+        return re.sub(r'\s+', ' ', s.lower().strip())[:200]
+    def _capfirst(s):
+        return s[0].upper() + s[1:] if s else s
+
+    task_part = ""
+    outcome_part = ""
+    had_marker = False
+    used_fallback = False
+
+    if ntfy_summary and "|" in ntfy_summary:
+        had_marker = True
+        tp, op = ntfy_summary.split("|", 1)
+        task_part = _capfirst(tp.strip())
+        outcome_part = _capfirst(op.strip())
+    else:
+        used_fallback = True
+        t = last_user_msg[:200].replace("\n", " ").strip()
+        task_part = _capfirst(t) + ("..." if len(last_user_msg) > 200 else "")
+        if edited_basenames:
+            shown = edited_basenames[:3]
+            more = len(edited_basenames) - len(shown)
+            files_str = ", ".join(shown) + (f" (+{more} more)" if more > 0 else "")
+            noun = "file" if len(edited_basenames) == 1 else "files"
+            outcome_part = f"Touched {len(edited_basenames)} {noun}: {files_str}"
+        elif tool_counts.get("Bash", 0) > 0:
+            n = tool_counts["Bash"]
+            noun = "command" if n == 1 else "commands"
+            outcome_part = f"Ran {n} {noun} ({first_bash_desc})" if first_bash_desc else f"Ran {n} {noun}"
+        elif last_assistant_text:
             outcome = last_assistant_text[-300:].replace("\n", " ").strip()
             for sep in ['. ', '! ', '— ', '; ']:
                 idx = outcome.rfind(sep)
@@ -647,14 +676,36 @@ with unittest.mock.patch("urllib.request.Request", MockRequest), \
                     break
             if len(outcome) > 200:
                 outcome = outcome[:200] + "..."
-            if outcome:
-                outcome = outcome[0].upper() + outcome[1:]
-            body = f"📋 {task_text}\n✅ {outcome}\n🔧 {tool_summary} · 💻 {hostname}"
-        else:
-            body = f"📋 {task_text}\n🔧 {tool_summary} · 💻 {hostname}"
+            outcome_part = _capfirst(outcome)
+
+    if outcome_part:
+        title_outcome = outcome_part[:80]
+        if len(outcome_part) > 80:
+            cut = title_outcome.rfind(" ")
+            if cut > 40:
+                title_outcome = title_outcome[:cut]
+            title_outcome = title_outcome.rstrip(" ,.;:") + "..."
+        title = f"Done: {project_name} - {title_outcome}"
+    else:
+        title = f"Claude done: {project_name} ({duration_str})"
+
+    drop_task = False
+    if task_part and outcome_part and last_user_msg:
+        ratio = difflib.SequenceMatcher(None, _norm(task_part), _norm(last_user_msg)).ratio()
+        if ratio >= 0.7:
+            drop_task = True
+
+    body_lines = []
+    if task_part and not drop_task:
+        body_lines.append(f"📋 {task_part}")
+    if outcome_part:
+        body_lines.append(f"✅ {outcome_part}")
+    body_lines.append(f"🔧 {tool_summary} · ⏱ {duration_str} · 💻 {hostname}")
+    body = "\n".join(body_lines)
 
     body = scrub_sensitive(body)
     title = scrub_sensitive(title)
+    title = title.encode("latin-1", errors="replace").decode("latin-1")
 
     import urllib.request
     req = urllib.request.Request(
@@ -675,26 +726,46 @@ with unittest.mock.patch("urllib.request.Request", MockRequest), \
     print(f"URL:{captured.get('url','')}")
     print(f"TOOL_SUMMARY:{tool_summary}")
     print(f"NTFY_SUMMARY:{ntfy_summary}")
+    print(f"HAD_MARKER:{had_marker}")
+    print(f"USED_FALLBACK:{used_fallback}")
+    print(f"DROP_TASK:{drop_task}")
+    print(f"OUTCOME_PART:{outcome_part}")
 PYTEST
 }
 
-# 10a: NTFY marker parsing with tool counts
+# 10a: NTFY marker — task DISTINCT from prompt (both task and outcome appear in body)
 section "Python — NTFY marker + tool counts"
 ts_old=$(ts_ago 120)
 transcript=$(make_transcript "marker.jsonl" \
-  "{\"type\":\"user\",\"userType\":\"external\",\"timestamp\":\"$ts_old\",\"message\":{\"content\":\"fix the auth bug\"}}" \
+  "{\"type\":\"user\",\"userType\":\"external\",\"timestamp\":\"$ts_old\",\"message\":{\"content\":\"please review the recent PR feedback\"}}" \
   "{\"type\":\"assistant\",\"message\":{\"content\":[{\"type\":\"tool_use\",\"name\":\"Read\"},{\"type\":\"tool_use\",\"name\":\"Edit\"},{\"type\":\"tool_use\",\"name\":\"Edit\"},{\"type\":\"tool_use\",\"name\":\"Bash\"},{\"type\":\"text\",\"text\":\"Done! <!-- NTFY: fix auth bug | Fixed null check in validate.ts, updated 2 tests -->\"}]}}")
 
 output=$(run_python_hook "$transcript" 5)
-assert_contains "title has project name" "$output" "Claude done:"
-assert_contains "title has duration" "$output" "m "
-assert_contains "body has task from marker (capitalized)" "$output" "Fix auth bug"
-assert_contains "body has outcome from marker (already capitalized)" "$output" "Fixed null check"
+assert_contains "title leads with outcome (Done: project - outcome)" "$output" "TITLE:Done:"
+assert_contains "title contains the marker outcome" "$output" "Fixed null check"
+assert_contains "body has duration in tools line" "$output" "⏱"
+assert_contains "body has task from marker (distinct from prompt)" "$output" "📋 Fix auth bug"
+assert_contains "body has outcome from marker (already capitalized)" "$output" "✅ Fixed null check"
 assert_contains "body has tools icon" "$output" "🔧"
 assert_contains "tool summary has edits" "$output" "2 edits"
 assert_contains "tool summary has reads" "$output" "1 reads"
 assert_contains "tool summary has commands" "$output" "1 commands"
 assert_contains "tool summary uses middle dot" "$output" "·"
+assert_contains "marker is recorded" "$output" "HAD_MARKER:True"
+assert_contains "drop_task is False when distinct" "$output" "DROP_TASK:False"
+
+# 10a-bis: Task line dropped when it echoes the user prompt (similarity ≥ 0.7)
+section "Python — task echo suppression"
+ts_old=$(ts_ago 120)
+transcript=$(make_transcript "echo.jsonl" \
+  "{\"type\":\"user\",\"userType\":\"external\",\"timestamp\":\"$ts_old\",\"message\":{\"content\":\"refresh the contributor cache\"}}" \
+  "{\"type\":\"assistant\",\"message\":{\"content\":[{\"type\":\"tool_use\",\"name\":\"Bash\"},{\"type\":\"text\",\"text\":\"<!-- NTFY: refresh contributor cache | Ran update-contributors.sh, added 4 entries -->\"}]}}")
+
+output=$(run_python_hook "$transcript" 5)
+assert_contains "echo suppression detected" "$output" "DROP_TASK:True"
+assert_not_contains "task line not in body when echoed" "$output" "📋 Refresh contributor cache"
+assert_contains "outcome still in body" "$output" "✅ Ran update-contributors.sh"
+assert_contains "title leads with outcome (Done: prefix)" "$output" "TITLE:Done:"
 
 # 10b: Fallback — no NTFY marker
 section "Python — fallback (no marker)"
@@ -1062,16 +1133,18 @@ assert_not_contains "fallback text not lowercase" "$output" "📋 refactor the"
 # ════════════════════════════════════════════════════════════════════
 section "Fallback with assistant text as outcome"
 
-# 17a: No NTFY marker but substantial assistant text — should extract outcome
+# 17a: No NTFY marker but substantial assistant text — extract outcome from text tail
+# Note: in fallback mode the task line is dropped (it's always 100% echo of the prompt)
 ts_old=$(ts_ago 60)
 transcript=$(make_transcript "fallback_assist.jsonl" \
   "{\"type\":\"user\",\"userType\":\"external\",\"timestamp\":\"$ts_old\",\"message\":{\"content\":\"add mTLS support\"}}" \
   "{\"type\":\"assistant\",\"message\":{\"content\":[{\"type\":\"text\",\"text\":\"I have implemented mutual TLS authentication. The server now validates client certificates and rejects unauthorized connections.\"}]}}")
 
 output=$(run_python_hook "$transcript" 5)
-assert_contains "fallback has outcome icon" "$output" "✅"
-assert_contains "fallback has assistant text" "$output" "client certificates"
-assert_contains "fallback has task from user msg" "$output" "Add mTLS support"
+assert_contains "fallback derives outcome from assistant text" "$output" "✅"
+assert_contains "fallback outcome contains assistant text" "$output" "client certificates"
+assert_contains "fallback title leads with outcome" "$output" "TITLE:Done:"
+assert_contains "fallback marks used_fallback" "$output" "USED_FALLBACK:True"
 
 # 17b: No NTFY marker and short assistant text (<=20 chars) — no outcome line
 transcript=$(make_transcript "fallback_short.jsonl" \
@@ -1120,6 +1193,222 @@ run_setup --topic remind-test-9z2 --token tk_remind2 --no-remind >/dev/null
 settings_content=$(cat "$FAKE_HOME/.claude/settings.json")
 assert_not_contains "no UserPromptSubmit with --no-remind" "$settings_content" '"UserPromptSubmit"'
 assert_contains "still has Stop hook" "$settings_content" '"Stop"'
+
+section "UserPromptSubmit reminder uses JSON additionalContext"
+
+FAKE_HOME="$SANDBOX/home_remind_json"
+mkdir -p "$FAKE_HOME"
+run_setup --topic remind-json-test-1z --token tk_rj1 >/dev/null
+settings_content=$(cat "$FAKE_HOME/.claude/settings.json")
+assert_contains "reminder command uses printf" "$settings_content" "printf"
+assert_contains "reminder payload mentions hookSpecificOutput" "$settings_content" "hookSpecificOutput"
+assert_contains "reminder payload mentions additionalContext" "$settings_content" "additionalContext"
+assert_contains "reminder mentions anti-pattern (no restate)" "$settings_content" "do NOT restate"
+
+# Extract the reminder command and verify it actually emits valid JSON when run
+remind_cmd=$(python3 -c "
+import json
+s = json.load(open('$FAKE_HOME/.claude/settings.json'))
+for h in s['hooks']['UserPromptSubmit']:
+    for hh in h['hooks']:
+        if 'printf' in hh.get('command', ''):
+            print(hh['command'])
+            break
+")
+remind_output=$(eval "$remind_cmd")
+emitted_event=$(echo "$remind_output" | python3 -c "import sys,json; print(json.load(sys.stdin)['hookSpecificOutput']['hookEventName'])" 2>&1)
+assert_eq "reminder emits valid JSON with correct event" "UserPromptSubmit" "$emitted_event"
+
+# ════════════════════════════════════════════════════════════════════
+# PART 19: SMARTER FALLBACK — outcome from Edit/Write tool usage
+# ════════════════════════════════════════════════════════════════════
+section "Python — fallback synthesises outcome from edited files"
+
+# 19a: Edit + Write tool usage with file_path inputs → "Touched N files: ..."
+ts_old=$(ts_ago 60)
+transcript=$(make_transcript "fallback_edits.jsonl" \
+  "{\"type\":\"user\",\"userType\":\"external\",\"timestamp\":\"$ts_old\",\"message\":{\"content\":\"do various things\"}}" \
+  "{\"type\":\"assistant\",\"message\":{\"content\":[{\"type\":\"tool_use\",\"name\":\"Edit\",\"input\":{\"file_path\":\"/repo/src/auth.ts\"}},{\"type\":\"tool_use\",\"name\":\"Edit\",\"input\":{\"file_path\":\"/repo/src/auth.ts\"}},{\"type\":\"tool_use\",\"name\":\"Write\",\"input\":{\"file_path\":\"/repo/tests/auth.test.ts\"}},{\"type\":\"text\",\"text\":\"done\"}]}}")
+
+output=$(run_python_hook "$transcript" 5)
+assert_contains "outcome lists touched files" "$output" "Touched 2 files: auth.ts, auth.test.ts"
+assert_contains "title leads with outcome (Done: prefix, not generic)" "$output" "TITLE:Done:"
+assert_contains "title contains touched-file summary" "$output" "Touched 2 files"
+assert_not_contains "fallback no longer echoes user prompt as task" "$output" "📋 Do various things"
+
+# 19b: >3 files → 3 shown plus "(+N more)"
+transcript=$(make_transcript "fallback_many.jsonl" \
+  "{\"type\":\"user\",\"userType\":\"external\",\"timestamp\":\"$ts_old\",\"message\":{\"content\":\"refactor everything\"}}" \
+  "{\"type\":\"assistant\",\"message\":{\"content\":[{\"type\":\"tool_use\",\"name\":\"Edit\",\"input\":{\"file_path\":\"/repo/a.ts\"}},{\"type\":\"tool_use\",\"name\":\"Edit\",\"input\":{\"file_path\":\"/repo/b.ts\"}},{\"type\":\"tool_use\",\"name\":\"Edit\",\"input\":{\"file_path\":\"/repo/c.ts\"}},{\"type\":\"tool_use\",\"name\":\"Edit\",\"input\":{\"file_path\":\"/repo/d.ts\"}},{\"type\":\"tool_use\",\"name\":\"Edit\",\"input\":{\"file_path\":\"/repo/e.ts\"}},{\"type\":\"text\",\"text\":\"done\"}]}}")
+
+output=$(run_python_hook "$transcript" 5)
+assert_contains "shows first 3 file basenames" "$output" "a.ts, b.ts, c.ts"
+assert_contains "shows +N more for extras" "$output" "(+2 more)"
+assert_contains "noun is plural" "$output" "Touched 5 files"
+
+# 19c: Single file → singular noun
+transcript=$(make_transcript "fallback_one.jsonl" \
+  "{\"type\":\"user\",\"userType\":\"external\",\"timestamp\":\"$ts_old\",\"message\":{\"content\":\"tweak readme\"}}" \
+  "{\"type\":\"assistant\",\"message\":{\"content\":[{\"type\":\"tool_use\",\"name\":\"Edit\",\"input\":{\"file_path\":\"/repo/README.md\"}},{\"type\":\"text\",\"text\":\"done\"}]}}")
+
+output=$(run_python_hook "$transcript" 5)
+assert_contains "singular file noun" "$output" "Touched 1 file: README.md"
+
+# 19d: No Edit/Write but Bash → "Ran N commands (desc)"
+transcript=$(make_transcript "fallback_bash.jsonl" \
+  "{\"type\":\"user\",\"userType\":\"external\",\"timestamp\":\"$ts_old\",\"message\":{\"content\":\"check the build\"}}" \
+  "{\"type\":\"assistant\",\"message\":{\"content\":[{\"type\":\"tool_use\",\"name\":\"Bash\",\"input\":{\"description\":\"Run unit tests\",\"command\":\"npm test\"}},{\"type\":\"tool_use\",\"name\":\"Bash\",\"input\":{\"command\":\"npm run lint\"}},{\"type\":\"text\",\"text\":\"done\"}]}}")
+
+output=$(run_python_hook "$transcript" 5)
+assert_contains "outcome shows ran N commands" "$output" "Ran 2 commands"
+assert_contains "outcome includes first bash description" "$output" "Run unit tests"
+
+# 19e: Single Bash → singular noun
+transcript=$(make_transcript "fallback_bash_one.jsonl" \
+  "{\"type\":\"user\",\"userType\":\"external\",\"timestamp\":\"$ts_old\",\"message\":{\"content\":\"poke things\"}}" \
+  "{\"type\":\"assistant\",\"message\":{\"content\":[{\"type\":\"tool_use\",\"name\":\"Bash\",\"input\":{\"command\":\"ls -la\"}},{\"type\":\"text\",\"text\":\"done\"}]}}")
+
+output=$(run_python_hook "$transcript" 5)
+assert_contains "singular bash command noun" "$output" "Ran 1 command"
+
+# 19f: No tools, no marker, no substantial assistant text → no outcome → old title kept
+transcript=$(make_transcript "fallback_none.jsonl" \
+  "{\"type\":\"user\",\"userType\":\"external\",\"timestamp\":\"$ts_old\",\"message\":{\"content\":\"hello\"}}" \
+  "{\"type\":\"assistant\",\"message\":{\"content\":[{\"type\":\"text\",\"text\":\"hi\"}]}}")
+
+output=$(run_python_hook "$transcript" 5)
+assert_contains "no-outcome falls back to old title" "$output" "TITLE:Claude done:"
+assert_contains "no-outcome shows task line" "$output" "📋 Hello"
+
+# ════════════════════════════════════════════════════════════════════
+# PART 20: SENT-LOG (~/.claude/hooks/ntfy-sent.log)
+# ════════════════════════════════════════════════════════════════════
+section "Sent-log: every successful send appends one JSON line"
+
+FAKE_HOME="$SANDBOX/home_sentlog"
+mkdir -p "$FAKE_HOME"
+run_setup --topic sentlog-test-1k --token tk_sentlog --threshold 5 >/dev/null
+HOOK="$FAKE_HOME/.claude/hooks/ntfy-notify.sh"
+SENT_LOG="$FAKE_HOME/.claude/hooks/ntfy-sent.log"
+
+# Drive the real hook against a one-shot http.server on a free localhost port.
+# Using BaseHTTPRequestHandler.handle_request keeps connection lifecycle correct
+# (proper HTTP framing) so urllib's POST completes cleanly and the hook proceeds
+# to append to the sent-log.
+ts_old=$(ts_ago 60)
+transcript=$(make_transcript "sentlog.jsonl" \
+  "{\"type\":\"user\",\"userType\":\"external\",\"timestamp\":\"$ts_old\",\"message\":{\"content\":\"do the thing\"}}" \
+  "{\"type\":\"assistant\",\"message\":{\"content\":[{\"type\":\"tool_use\",\"name\":\"Edit\",\"input\":{\"file_path\":\"/repo/x.ts\"}},{\"type\":\"text\",\"text\":\"<!-- NTFY: cleanup x.ts | Edited x.ts in src and removed dead code -->\"}]}}")
+
+start_oneshot_listener() {
+  local var_name="$1"
+  local port
+  port=$(python3 -c "import socket; s=socket.socket(); s.bind(('127.0.0.1',0)); print(s.getsockname()[1]); s.close()")
+  python3 -c "
+from http.server import HTTPServer, BaseHTTPRequestHandler
+class H(BaseHTTPRequestHandler):
+    def do_POST(self):
+        try:
+            n = int(self.headers.get('Content-Length','0'))
+            self.rfile.read(n)
+        except Exception: pass
+        self.send_response(200); self.send_header('Content-Length','0'); self.end_headers()
+    def log_message(self,*a,**k): pass
+HTTPServer(('127.0.0.1', $port), H).handle_request()
+" &
+  printf -v "$var_name" "%s" "$port"
+  LISTENER_PID=$!
+  # Brief moment for bind() to complete
+  sleep 0.2
+}
+
+start_oneshot_listener PORT
+
+# Override the server for this run
+cat > "$FAKE_HOME/.claude/hooks/ntfy-config.env" <<EOF
+NTFY_TOPIC=sentlog-test-1k
+NTFY_TOKEN=tk_sentlog
+NTFY_THRESHOLD=5
+NTFY_SERVER=http://127.0.0.1:$PORT
+EOF
+chmod 600 "$FAKE_HOME/.claude/hooks/ntfy-config.env"
+
+set +e
+echo "{\"hook_event_name\":\"Stop\",\"transcript_path\":\"$transcript\",\"cwd\":\"/tmp/myproj\"}" | HOME="$FAKE_HOME" bash "$HOOK" 2>/dev/null
+hook_code=$?
+wait "$LISTENER_PID" 2>/dev/null
+set -e
+
+assert_exit_code "hook exits 0 on successful send" "0" "$hook_code"
+assert_file_exists "sent-log created on first send" "$SENT_LOG"
+
+if [[ -f "$SENT_LOG" ]]; then
+  log_line=$(head -n 1 "$SENT_LOG")
+  set +e
+  python3 -c "import json,sys; json.loads(sys.argv[1])" "$log_line" 2>/dev/null; vc=$?
+  set -e
+  assert_exit_code "sent-log line is valid JSON" "0" "$vc"
+  assert_contains "log has event field" "$log_line" '"event":'
+  assert_contains "log has Stop event type" "$log_line" '"Stop"'
+  assert_contains "log has project field" "$log_line" '"project":'
+  assert_contains "log has duration_s" "$log_line" '"duration_s":'
+  assert_contains "log has title" "$log_line" '"title":'
+  assert_contains "log has body" "$log_line" '"body":'
+  assert_contains "log records had_marker=true for Stop event" "$log_line" '"had_marker": true'
+  assert_contains "log records used_fallback=false for Stop event" "$log_line" '"used_fallback": false'
+fi
+
+# Second send → log appended (not overwritten)
+start_oneshot_listener PORT2
+sed -i "s|NTFY_SERVER=.*|NTFY_SERVER=http://127.0.0.1:$PORT2|" "$FAKE_HOME/.claude/hooks/ntfy-config.env"
+set +e
+echo "{\"hook_event_name\":\"Stop\",\"transcript_path\":\"$transcript\",\"cwd\":\"/tmp/myproj\"}" | HOME="$FAKE_HOME" bash "$HOOK" 2>/dev/null
+wait "$LISTENER_PID" 2>/dev/null
+set -e
+
+line_count=$(wc -l < "$SENT_LOG" | tr -d ' ')
+assert_eq "sent-log appended (now 2 lines)" "2" "$line_count"
+
+# ════════════════════════════════════════════════════════════════════
+# PART 21: --trim-log FLAG
+# ════════════════════════════════════════════════════════════════════
+section "--trim-log: trims sent-log to last N lines"
+
+FAKE_HOME="$SANDBOX/home_trim"
+mkdir -p "$FAKE_HOME/.claude/hooks"
+
+# No log file yet → graceful no-op
+output=$(HOME="$FAKE_HOME" bash "$SETUP_SCRIPT" --trim-log 100 2>&1)
+assert_contains "trim-log no-op when no log" "$output" "nothing to trim"
+
+# Pre-populate a 50-line log
+TLOG="$FAKE_HOME/.claude/hooks/ntfy-sent.log"
+for i in $(seq 1 50); do
+  echo "{\"i\":$i}" >> "$TLOG"
+done
+
+# Trim to last 10
+output=$(HOME="$FAKE_HOME" bash "$SETUP_SCRIPT" --trim-log 10 2>&1)
+assert_contains "trim-log reports before/after" "$output" "50 → 10 lines"
+line_count=$(wc -l < "$TLOG" | tr -d ' ')
+assert_eq "log trimmed to 10 lines" "10" "$line_count"
+first_kept=$(head -n 1 "$TLOG")
+last_kept=$(tail -n 1 "$TLOG")
+assert_eq "kept the LAST 10 entries (first kept is i=41)" '{"i":41}' "$first_kept"
+assert_eq "kept the LAST 10 entries (last kept is i=50)" '{"i":50}' "$last_kept"
+
+# Default value (no N) → 1000
+for i in $(seq 1 5); do
+  echo "{\"i\":extra-$i}" >> "$TLOG"
+done
+output=$(HOME="$FAKE_HOME" bash "$SETUP_SCRIPT" --trim-log 2>&1)
+assert_contains "default trim keeps everything if under 1000" "$output" "15 → 15 lines"
+
+# --trim-log doesn't require --topic/--token
+set +e
+HOME="$FAKE_HOME" bash "$SETUP_SCRIPT" --trim-log 100 >/dev/null 2>&1; code=$?
+set -e
+assert_exit_code "--trim-log alone exits 0" "0" "$code"
 
 # ════════════════════════════════════════════════════════════════════
 # SUMMARY
