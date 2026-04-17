@@ -15,6 +15,19 @@ bash setup-claude-ntfy.sh --history
 bash setup-claude-ntfy.sh --trim-log [N]   # one-shot: trim ~/.claude/hooks/ntfy-sent.log to last N (default 1000)
 ```
 
+`--threshold` defaults to 30 seconds; `--server` defaults to `https://ntfy.sh`.
+
+## Files written
+
+| Path | Purpose |
+|------|---------|
+| `~/.claude/hooks/ntfy-config.env` | Topic, token, threshold, server (chmod 600) |
+| `~/.claude/hooks/ntfy-notify.sh` | Hook dispatcher shared by all events |
+| `~/.claude/hooks/ntfy-sent.log` | Append-only JSONL of sent notifications |
+| `~/.claude/hooks/ntfy-errors.log` | Hook error log |
+| `~/.claude/settings.json` | Merged hook entries (existing keys preserved) |
+| `~/.claude/CLAUDE.md` | Appended NTFY marker instructions |
+
 ## Architecture
 
 The script performs four operations in sequence:
@@ -39,8 +52,14 @@ The script performs four operations in sequence:
 - Errors are logged to `~/.claude/hooks/ntfy-errors.log`.
 - Sent notifications are logged (one JSON line each) to `~/.claude/hooks/ntfy-sent.log`. Append-only — trim with `bash setup-claude-ntfy.sh --trim-log [N]` (default keeps last 1000) or ask Claude to do it occasionally.
 - Timestamps can be ISO strings or Unix epoch (ms or seconds).
-- **Outcome-first title**: when an outcome can be derived (from a marker, edited file basenames, or Bash commands), the title is `Done: {project} - {outcome[:80]}` instead of the legacy `Claude done: {project} ({duration})`. Title is ASCII-only — urllib encodes HTTP headers as latin-1, so common punctuation (em/en dashes, smart quotes, ellipsis) is mapped to ASCII equivalents, then anything still outside latin-1 (emojis, ✓, ✅) is stripped (`errors="ignore"`) and whitespace collapsed. Body is sent UTF-8 in the request data so the same chars survive there. Duration moves to the body's tools line. The legacy title is kept only when no outcome is derivable.
-- **No-marker fallback synthesises outcome from tool usage**: prefers `Touched N files: a.ts, b.ts, c.ts (+M more)` from `Edit`/`Write`/`NotebookEdit` `file_path` inputs, falling back to `Ran N commands (...)` from `Bash`, and only then to the last assistant text tail. Avoids the "notification just echoes my prompt" failure mode.
+- **Outcome-first title**: when an outcome can be derived (from a marker, edited file basenames, or Bash commands), the title is `Done: {project} - {outcome[:80]}` instead of the legacy `Claude done: {project} ({duration})` — the legacy title is kept only when no outcome is derivable.
+  - Title is ASCII-only because urllib encodes HTTP headers as latin-1: common punctuation (em/en dashes, smart quotes, ellipsis) is mapped to ASCII equivalents, then anything still outside latin-1 (emojis, ✓, ✅) is stripped (`errors="ignore"`) and whitespace collapsed.
+  - Body is sent UTF-8 in the request data so the same characters survive there. Duration moves to the body's tools line.
+- **No-marker fallback synthesises outcome from tool usage**. Order of preference:
+  1. `Touched N files: a.ts, b.ts, c.ts (+M more)` from `Edit`/`Write`/`NotebookEdit` `file_path` inputs.
+  2. `Ran N commands (...)` from `Bash` tool uses.
+  3. The last assistant text tail.
+  Avoids the "notification just echoes my prompt" failure mode.
 - **Task-line echo suppression**: if the marker's `task` is similar to the user's prompt (`difflib.SequenceMatcher` ratio ≥ 0.7), the `📋 task` body line is dropped — the body becomes outcome + tools only. In fallback mode the task IS the user prompt, so it's always dropped when an outcome is available.
 - Notification titles include the project folder name (from `cwd` in hook input) to identify which Claude session sent the notification.
 - Notification (idle_prompt) hook is disabled by default — it fires redundantly after Stop events. Enable with `--idle`.
