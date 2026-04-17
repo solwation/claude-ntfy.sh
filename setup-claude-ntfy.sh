@@ -4,9 +4,19 @@ set -euo pipefail
 # setup-claude-ntfy.sh — Install Claude Code ntfy.sh notification hook
 # Usage: bash ~/setup-claude-ntfy.sh --topic "my-topic" --token "tk_xxx" [--threshold 30] [--server "https://ntfy.sh"]
 
-VERSION="1.2.1"
+VERSION="1.3.0"
 
 HISTORY="$(cat << 'HISTEOF'
+1.3.0  2026-04-17  Fix reminder-hook duplication + harden marker regex
+  - Reminder hooks now carry a `# claude-ntfy-reminder` sentinel comment so
+    is_ntfy_hook() can find/replace/remove them — fixes re-run duplication and
+    makes --no-remind actually remove the reminder entry
+  - One-time migration on setup: any UserPromptSubmit hook whose command
+    contains the v1.1 pattern `End response with: <!-- NTFY:` is removed so
+    existing installs get cleaned up automatically
+  - Marker-extraction regex rejects template/placeholder captures
+    (`task | outcome`, `3-6 word task | concrete outcome`, etc.) so quoting the
+    marker format in assistant text no longer poisons the notification
 1.2.1  2026-04-15  Cleaner title sanitisation
   - Non-latin-1 chars in title (✓, ✅, emojis) are now STRIPPED rather than
     replaced with '?' — no more "Verified ? hook handles" lock-screen noise
@@ -289,6 +299,36 @@ def scrub_sensitive(text):
     )
     return text
 
+def is_template_marker(capture):
+    """Return True if the NTFY marker capture looks like a quoted example/template
+    rather than a real marker emitted by Claude. Stops assistant text that
+    quotes the marker format (e.g. "`<!-- NTFY: task | outcome -->`") from
+    poisoning the notification when the real marker is missing.
+
+    Guards against:
+      - `task | outcome` literal placeholders
+      - `3-6 word task | concrete outcome ...` (the reminder hook's template)
+      - Either half being empty / only the word "task" or "outcome"
+    """
+    if not capture or "|" not in capture:
+        return True
+    tp, op = capture.split("|", 1)
+    tp_n = re.sub(r'\s+', ' ', tp.strip().lower())
+    op_n = re.sub(r'\s+', ' ', op.strip().lower())
+    if not tp_n or not op_n:
+        return True
+    placeholder_halves = {
+        "task", "outcome", "the task", "the outcome",
+        "3-6 word task", "3 6 word task", "word task",
+        "concrete outcome",
+    }
+    if tp_n in placeholder_halves or op_n in placeholder_halves:
+        return True
+    # Reminder hook's exact template phrase
+    if "concrete outcome" in op_n and "files changed" in op_n:
+        return True
+    return False
+
 try:
     # Read JSONL transcript
     entries = []
@@ -386,10 +426,17 @@ try:
                                     first_bash_desc = str(desc).splitlines()[0][:80]
                         elif block.get("type") == "text":
                             text = block.get("text", "").strip()
-                            # Look for <!-- NTFY: ... --> marker
-                            m = re.search(r'<!--\s*NTFY:\s*(.+?)\s*-->', text)
-                            if m:
-                                ntfy_summary = m.group(1)
+                            # Look for all <!-- NTFY: ... --> markers and pick
+                            # the last non-template one. Template/placeholder
+                            # captures (e.g. from assistant text quoting the
+                            # marker format as an example) must be rejected or
+                            # they poison the notification when the real marker
+                            # is missing.
+                            for _m in re.finditer(r'<!--\s*NTFY:\s*(.+?)\s*-->', text):
+                                cand = _m.group(1).strip()
+                                if is_template_marker(cand):
+                                    continue
+                                ntfy_summary = cand
                             # Track last substantial text for fallback
                             # Strip the NTFY marker itself from consideration
                             clean = re.sub(r'<!--\s*NTFY:.*?-->', '', text).strip()
@@ -633,10 +680,34 @@ if os.path.exists(settings_file):
 if "hooks" not in settings:
     settings["hooks"] = {}
 
+# Identifiers used to find ntfy-owned hook entries across re-runs and version
+# upgrades. Without these, re-running setup would duplicate entries that don't
+# end with `ntfy-notify.sh` (like the UserPromptSubmit reminder hook).
+NTFY_REMINDER_SENTINEL = "claude-ntfy-reminder"     # embedded in current (v1.3+) reminder command
+NTFY_V1_REMINDER_MARKER = "End response with: <!-- NTFY:"  # v1.1 old echo reminder
+NTFY_V12_REMINDER_MARKER = "Reminder for the notification hook"  # v1.2 printf reminder (no sentinel)
+
+def _looks_like_ntfy_reminder_cmd(cmd):
+    return (
+        NTFY_REMINDER_SENTINEL in cmd
+        or NTFY_V1_REMINDER_MARKER in cmd
+        or NTFY_V12_REMINDER_MARKER in cmd
+    )
+
 def is_ntfy_hook(entry):
-    """Check if a hook entry belongs to ntfy-notify.sh."""
+    """Check if a hook entry belongs to ntfy-notify.sh (or is a legacy/current ntfy reminder)."""
     for h in entry.get("hooks", []):
-        if h.get("command", "").endswith("ntfy-notify.sh"):
+        cmd = h.get("command", "")
+        if cmd.endswith("ntfy-notify.sh"):
+            return True
+        if _looks_like_ntfy_reminder_cmd(cmd):
+            return True
+    return False
+
+def is_ntfy_reminder_entry(entry):
+    """Stricter check — only UserPromptSubmit reminder entries (v1.1/v1.2/v1.3)."""
+    for h in entry.get("hooks", []):
+        if _looks_like_ntfy_reminder_cmd(h.get("command", "")):
             return True
     return False
 
@@ -702,10 +773,25 @@ _remind_payload = {
 }
 remind_hook = {
     "type": "command",
-    "command": "printf '%s' " + _shlex.quote(json.dumps(_remind_payload)),
+    # Trailing `# claude-ntfy-reminder` is a shell comment (ignored by the
+    # shell) that lets is_ntfy_reminder_entry() identify this entry on re-run
+    # so it can be replaced rather than duplicated. Without this sentinel,
+    # upsert would fail to find the old entry (command doesn't end in
+    # ntfy-notify.sh) and each re-run would append a new copy.
+    "command": "printf '%s' " + _shlex.quote(json.dumps(_remind_payload)) + " # " + NTFY_REMINDER_SENTINEL,
     "timeout": 5
 }
-upsert_hook("UserPromptSubmit", {"hooks": [remind_hook]}, notify_remind)
+
+# UserPromptSubmit — remove ALL existing ntfy reminder entries (handles v1.1
+# echo duplication + v1.2 re-run duplication) then add current one if enabled.
+ups_list = settings["hooks"].setdefault("UserPromptSubmit", [])
+settings["hooks"]["UserPromptSubmit"] = [
+    e for e in ups_list if not is_ntfy_reminder_entry(e)
+]
+if notify_remind:
+    settings["hooks"]["UserPromptSubmit"].append({"hooks": [remind_hook]})
+if not settings["hooks"]["UserPromptSubmit"]:
+    del settings["hooks"]["UserPromptSubmit"]
 
 with open(settings_file, "w") as f:
     json.dump(settings, f, indent=2)

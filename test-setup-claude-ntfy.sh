@@ -605,9 +605,28 @@ with unittest.mock.patch("urllib.request.Request", MockRequest), \
                                     first_bash_desc = str(desc).splitlines()[0][:80]
                         elif block.get("type") == "text":
                             text = block.get("text", "").strip()
-                            m = re.search(r'<!--\s*NTFY:\s*(.+?)\s*-->', text)
-                            if m:
-                                ntfy_summary = m.group(1)
+                            # Accept all markers, but skip template/placeholder
+                            # captures (kept in sync with setup-claude-ntfy.sh
+                            # is_template_marker)
+                            def _is_template(cap):
+                                if not cap or "|" not in cap:
+                                    return True
+                                tp, op = cap.split("|", 1)
+                                tp_n = re.sub(r'\s+', ' ', tp.strip().lower())
+                                op_n = re.sub(r'\s+', ' ', op.strip().lower())
+                                if not tp_n or not op_n:
+                                    return True
+                                ph = {"task","outcome","the task","the outcome","3-6 word task","3 6 word task","word task","concrete outcome"}
+                                if tp_n in ph or op_n in ph:
+                                    return True
+                                if "concrete outcome" in op_n and "files changed" in op_n:
+                                    return True
+                                return False
+                            for _m in re.finditer(r'<!--\s*NTFY:\s*(.+?)\s*-->', text):
+                                cand = _m.group(1).strip()
+                                if _is_template(cand):
+                                    continue
+                                ntfy_summary = cand
                             clean = re.sub(r'<!--\s*NTFY:.*?-->', '', text).strip()
                             if clean and len(clean) > 20:
                                 last_assistant_text = clean
@@ -1264,6 +1283,153 @@ for h in s['hooks']['UserPromptSubmit']:
 remind_output=$(eval "$remind_cmd")
 emitted_event=$(echo "$remind_output" | python3 -c "import sys,json; print(json.load(sys.stdin)['hookSpecificOutput']['hookEventName'])" 2>&1)
 assert_eq "reminder emits valid JSON with correct event" "UserPromptSubmit" "$emitted_event"
+
+# Sentinel must be present so is_ntfy_reminder_entry() can find the hook on re-run
+assert_contains "reminder command carries claude-ntfy-reminder sentinel" "$settings_content" "claude-ntfy-reminder"
+
+section "UserPromptSubmit reminder idempotent on re-run"
+
+# Re-running setup must not duplicate the reminder (the regression: previously
+# is_ntfy_hook() only matched ntfy-notify.sh, so each re-run appended a copy).
+FAKE_HOME="$SANDBOX/home_remind_rerun"
+mkdir -p "$FAKE_HOME"
+run_setup --topic remind-rerun-1a --token tk_rerun1 >/dev/null
+run_setup --topic remind-rerun-1a --token tk_rerun1 >/dev/null
+run_setup --topic remind-rerun-1a --token tk_rerun1 >/dev/null
+reminder_count=$(python3 -c "
+import json
+s = json.load(open('$FAKE_HOME/.claude/settings.json'))
+n = 0
+for e in s.get('hooks', {}).get('UserPromptSubmit', []):
+    for h in e.get('hooks', []):
+        if 'claude-ntfy-reminder' in h.get('command', ''):
+            n += 1
+print(n)
+")
+assert_eq "reminder appears exactly once after 3 runs" "1" "$reminder_count"
+
+section "UserPromptSubmit reminder migrates v1.1 echo hook"
+
+# Simulate an existing v1.1 install: plain echo hook registered under
+# UserPromptSubmit. Running the current setup must REMOVE it (otherwise both
+# reminders fire — the user observed this as duplicate system-reminders).
+FAKE_HOME="$SANDBOX/home_remind_migrate"
+mkdir -p "$FAKE_HOME/.claude"
+cat > "$FAKE_HOME/.claude/settings.json" << 'EOF'
+{
+  "hooks": {
+    "UserPromptSubmit": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "echo 'End response with: <!-- NTFY: task | outcome -->'",
+            "timeout": 5
+          }
+        ]
+      }
+    ]
+  }
+}
+EOF
+run_setup --topic migrate-remind-2b --token tk_migrate2 >/dev/null
+settings_content=$(cat "$FAKE_HOME/.claude/settings.json")
+assert_not_contains "v1.1 echo reminder is removed" "$settings_content" "End response with:"
+assert_contains "v1.3 sentinel reminder is present" "$settings_content" "claude-ntfy-reminder"
+ups_count=$(python3 -c "
+import json
+s = json.load(open('$FAKE_HOME/.claude/settings.json'))
+print(len(s.get('hooks', {}).get('UserPromptSubmit', [])))
+")
+assert_eq "UserPromptSubmit has exactly one entry after migration" "1" "$ups_count"
+
+section "UserPromptSubmit reminder migrates v1.2 printf-without-sentinel hook"
+
+# v1.2 shipped the printf reminder but without a sentinel, so re-running from
+# v1.2 would previously duplicate it. The stable phrase "Reminder for the
+# notification hook" lets us recognise and replace it.
+FAKE_HOME="$SANDBOX/home_remind_migrate_v12"
+mkdir -p "$FAKE_HOME/.claude"
+cat > "$FAKE_HOME/.claude/settings.json" << 'EOF'
+{
+  "hooks": {
+    "UserPromptSubmit": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "printf '%s' '{\"hookSpecificOutput\":{\"hookEventName\":\"UserPromptSubmit\",\"additionalContext\":\"Reminder for the notification hook: end your response with a marker\"}}'",
+            "timeout": 5
+          }
+        ]
+      }
+    ]
+  }
+}
+EOF
+run_setup --topic migrate-v12-4d --token tk_migv124 >/dev/null
+ups_count_v12=$(python3 -c "
+import json
+s = json.load(open('$FAKE_HOME/.claude/settings.json'))
+print(len(s.get('hooks', {}).get('UserPromptSubmit', [])))
+")
+assert_eq "v1.2 printf hook replaced, not duplicated" "1" "$ups_count_v12"
+settings_content=$(cat "$FAKE_HOME/.claude/settings.json")
+assert_contains "remaining entry carries v1.3 sentinel" "$settings_content" "claude-ntfy-reminder"
+
+section "UserPromptSubmit --no-remind removes existing reminder"
+
+# Pre-seed the reminder, then re-run with --no-remind. The reminder must be
+# gone (previously broken: is_ntfy_hook() didn't match the reminder command).
+FAKE_HOME="$SANDBOX/home_remind_off_existing"
+mkdir -p "$FAKE_HOME"
+run_setup --topic remind-off-3c --token tk_off3 >/dev/null
+settings_content=$(cat "$FAKE_HOME/.claude/settings.json")
+assert_contains "reminder initially present" "$settings_content" "claude-ntfy-reminder"
+run_setup --topic remind-off-3c --token tk_off3 --no-remind >/dev/null
+settings_content=$(cat "$FAKE_HOME/.claude/settings.json")
+assert_not_contains "reminder removed by --no-remind" "$settings_content" "claude-ntfy-reminder"
+assert_not_contains "no UserPromptSubmit key after --no-remind" "$settings_content" '"UserPromptSubmit"'
+
+section "Marker regex rejects template/placeholder captures"
+
+# Assistant text quoting the marker format (e.g. in meta-discussions) must NOT
+# be parsed as a real marker — otherwise the notification shows "Task / Outcome".
+ts_old=$(ts_ago 60)
+
+# 1) Literal "task | outcome" placeholder
+transcript=$(make_transcript "tpl_placeholder.jsonl" \
+  "{\"type\":\"user\",\"userType\":\"external\",\"timestamp\":\"$ts_old\",\"message\":{\"content\":\"explain the hook\"}}" \
+  "{\"type\":\"assistant\",\"message\":{\"content\":[{\"type\":\"tool_use\",\"name\":\"Read\",\"input\":{}},{\"type\":\"text\",\"text\":\"The format is <!-- NTFY: task | outcome --> and nothing more.\"}]}}")
+output=$(run_python_hook "$transcript" 5)
+assert_contains "placeholder marker triggers fallback" "$output" "USED_FALLBACK:True"
+assert_not_contains "title does not say 'Outcome'" "$output" "TITLE:Done: .* - Outcome"
+assert_not_contains "body does not show placeholder task" "$output" "📋 Task"
+
+# 2) Reminder hook's full template phrase
+transcript=$(make_transcript "tpl_reminder.jsonl" \
+  "{\"type\":\"user\",\"userType\":\"external\",\"timestamp\":\"$ts_old\",\"message\":{\"content\":\"explain the reminder\"}}" \
+  "{\"type\":\"assistant\",\"message\":{\"content\":[{\"type\":\"tool_use\",\"name\":\"Read\",\"input\":{}},{\"type\":\"text\",\"text\":\"The reminder says <!-- NTFY: 3-6 word task | concrete outcome (files changed, counts, command names) -->.\"}]}}")
+output=$(run_python_hook "$transcript" 5)
+assert_contains "reminder-template marker triggers fallback" "$output" "USED_FALLBACK:True"
+
+# 3) Mixed: example FIRST, real marker LAST — real marker wins
+transcript=$(make_transcript "tpl_real_wins.jsonl" \
+  "{\"type\":\"user\",\"userType\":\"external\",\"timestamp\":\"$ts_old\",\"message\":{\"content\":\"fix stuff and explain format\"}}" \
+  "{\"type\":\"assistant\",\"message\":{\"content\":[{\"type\":\"text\",\"text\":\"Format is <!-- NTFY: task | outcome -->, example in context.\"}]}}" \
+  "{\"type\":\"assistant\",\"message\":{\"content\":[{\"type\":\"text\",\"text\":\"Shipped. <!-- NTFY: fix stuff | Edited foo.ts:42, added null check -->\"}]}}")
+output=$(run_python_hook "$transcript" 5)
+assert_contains "real marker wins over earlier template" "$output" "HAD_MARKER:True"
+assert_contains "real outcome used in title" "$output" "Edited foo.ts:42"
+
+# 4) Mixed: real marker FIRST, template LAST — real marker still wins (not overwritten)
+transcript=$(make_transcript "tpl_no_regress.jsonl" \
+  "{\"type\":\"user\",\"userType\":\"external\",\"timestamp\":\"$ts_old\",\"message\":{\"content\":\"fix it\"}}" \
+  "{\"type\":\"assistant\",\"message\":{\"content\":[{\"type\":\"text\",\"text\":\"<!-- NTFY: fix bug | Edited auth.ts:99, added null guard -->\"}]}}" \
+  "{\"type\":\"assistant\",\"message\":{\"content\":[{\"type\":\"text\",\"text\":\"PS: format is <!-- NTFY: task | outcome -->.\"}]}}")
+output=$(run_python_hook "$transcript" 5)
+assert_contains "template after real does not overwrite" "$output" "HAD_MARKER:True"
+assert_contains "real outcome survives" "$output" "Edited auth.ts:99"
 
 # ════════════════════════════════════════════════════════════════════
 # PART 19: SMARTER FALLBACK — outcome from Edit/Write tool usage
