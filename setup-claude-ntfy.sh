@@ -4,9 +4,16 @@ set -euo pipefail
 # setup-claude-ntfy.sh — Install Claude Code ntfy.sh notification hook
 # Usage: bash ~/setup-claude-ntfy.sh --topic "my-topic" --token "tk_xxx" [--threshold 30] [--server "https://ntfy.sh"]
 
-VERSION="1.3.0"
+VERSION="1.3.1"
 
 HISTORY="$(cat << 'HISTEOF'
+1.3.1  2026-04-19  Marker instructions ask for issue/bug ID + title when applicable
+  - CLAUDE.md NTFY block gains a new rule: when work ties to a JIRA/GitHub/GitLab
+    ticket, the task part should lead with the ID plus a short title from the
+    ticket, so the phone-lock notification shows "which bug?" at a glance
+    instead of just the technical diff summary
+  - Added 6 new Good examples (JIRA, GH, #123, BUG-, PR review, multi-ticket,
+    investigation-only) and one new Bad example (bare ID with no title)
 1.3.0  2026-04-17  Fix reminder-hook duplication + harden marker regex
   - Reminder hooks now carry a `# claude-ntfy-reminder` sentinel comment so
     is_ntfy_hook() can find/replace/remove them — fixes re-run duplication and
@@ -812,13 +819,22 @@ REQUIRED — Every response MUST end with this exact format (parsed by notificat
 Rules (these directly determine what shows up on the user's phone lock screen):
 - task: a short 3–6 word LABEL of the work. Not a sentence. Not a restatement of the user's request.
 - outcome: what you ACTUALLY DID — concrete files, function names, counts, command names, commit hashes. NOT a restatement of the request, NOT 'as requested', NOT 'done'.
+- If the work ties to a specific issue/bug/ticket/PR (e.g. JIRA-1234, #567, GH-42, BUG-99), LEAD the task with that ID followed by a short title taken from the ticket (not invented), and keep the outcome a brief summary of what was done. The ID+title gives the user the \"which bug?\" context at a glance; the outcome says \"what changed\". Don't put just the bare ID in task — always include the ticket's title so the user doesn't have to open the ticket to know context.
 - The outcome leads the notification title, so make it specific enough that the user knows what changed without opening their phone.
 
 Bad:  <!-- NTFY: refresh the contributor cache | refreshing the contributor cache as requested -->
 Bad:  <!-- NTFY: fix the bug | Fixed the bug -->
+Bad:  <!-- NTFY: fix JIRA-1234 | Updated CheckoutService.java and added tests -->   (task has the ID but no title — user still has to open the ticket to know what it's about)
 Good: <!-- NTFY: refresh contributor cache | Ran update-contributors.sh, added 4 entries to .contributors.json, committed as a1b2c3d -->
 Good: <!-- NTFY: fix failing auth tests | Fixed 3 tests in auth/validate.ts — added null check in validateToken(), updated test fixtures to cover edge case -->
 Good: <!-- NTFY: add dark mode toggle | Added toggle component to settings page with localStorage persistence, updated theme context provider, all 12 tests pass -->
+Good: <!-- NTFY: JIRA-1234 checkout NPE on empty cart | Added null guard in CheckoutService.calculateTotal(), added regression test, 3 tests pass -->
+Good: <!-- NTFY: GH-456 login redirect loop | Root cause was stale CSRF cookie — cleared on 401 in authInterceptor.ts, added cookie-clear test -->
+Good: <!-- NTFY: #812 slow dashboard queries | Added covering index on events(user_id, created_at), p95 load dropped from 4.1s to 320ms in staging -->
+Good: <!-- NTFY: PR #123 review comments | Addressed 5 review comments on auth/session.ts — renamed cache key, inlined helper, added 2 edge-case tests -->
+Good: <!-- NTFY: BUG-99 pagination off-by-one | Fixed off-by-one in PaginatedList.slice(), added boundary test for page 0 and last page -->
+Good: <!-- NTFY: #42 + #58 duplicate-email signup | Deduped signup guard in UserService.create(), covered both issues with single integration test -->   (multiple tickets — list them compactly)
+Good: <!-- NTFY: investigate JIRA-1234 timeout | Reproduced hang, found deadlock in OrderService.lock(), documented in ticket comment, no code change yet -->   (investigation-only is fine — outcome makes it clear nothing shipped)
 
 SECURITY: Never include passwords, API keys, tokens, secrets, or credentials in the NTFY line.
 $NTFY_END"
