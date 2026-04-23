@@ -4,9 +4,23 @@ set -euo pipefail
 # setup-claude-ntfy.sh — Install Claude Code ntfy.sh notification hook
 # Usage: bash ~/setup-claude-ntfy.sh --topic "my-topic" --token "tk_xxx" [--threshold 30] [--server "https://ntfy.sh"]
 
-VERSION="1.3.1"
+VERSION="1.4.0"
 
 HISTORY="$(cat << 'HISTEOF'
+1.4.0  2026-04-23  --uninstall flag + interactive install/re-install prompts
+  - New --uninstall flag: removes config, hook script, logs, strips ntfy entries
+    from ~/.claude/settings.json, and deletes the BEGIN/END block from
+    ~/.claude/CLAUDE.md. Previously users had to clean up by hand.
+  - Fresh install now shows a short "this script will do X / continue?" summary
+    before writing anything
+  - Re-running the installer on an existing install now prompts: update /
+    uninstall / cancel, instead of silently overwriting
+  - New --yes / -y flag skips all interactive prompts (needed for CI and tests)
+  - Prompts are auto-skipped when stdin is not a TTY (piped installs, CI)
+  - Fix: CLAUDE.md rstrip one-liner evaluated open(p,'w') (truncating) before
+    open(p).read(), so re-running the installer against a CLAUDE.md with a
+    pre-existing NTFY block would wipe the user's own content. Now the content
+    is read first, then written back.
 1.3.1  2026-04-19  Marker instructions ask for issue/bug ID + title when applicable
   - CLAUDE.md NTFY block gains a new rule: when work ties to a JIRA/GitHub/GitLab
     ticket, the task part should lead with the ID plus a short title from the
@@ -83,6 +97,10 @@ Options:
   --no-remind         Disable UserPromptSubmit reminder (NTFY marker reminder each turn)
   --trim-log [N]      Trim ~/.claude/hooks/ntfy-sent.log to last N lines (default 1000) and exit.
                       Does not require --topic/--token. Use this occasionally if the log gets large.
+  --uninstall         Remove all installed files, hook entries in settings.json, and the
+                      NTFY block in CLAUDE.md. Does not require --topic/--token.
+  --yes, -y           Skip all interactive confirmation prompts (install/re-install/uninstall).
+                      Prompts are also skipped automatically when stdin is not a TTY.
   --help              Show this help message
   --version           Show version number
   --history           Show full release history
@@ -105,6 +123,8 @@ Examples:
   bash $0 --topic my-alerts --token tk_abc123 --threshold 60
   bash $0 --topic my-alerts --token tk_abc123 --no-idle --no-permission
   bash $0 --topic my-alerts --token tk_abc123 --server https://ntfy.example.com
+  bash $0 --uninstall
+  bash $0 --uninstall --yes
 EOF
 }
 
@@ -117,6 +137,8 @@ NOTIFY_IDLE=false
 NOTIFY_PERMISSION=true
 NOTIFY_REMIND=true
 TRIM_LOG=""   # if non-empty, run trim-log mode and exit (value is N, lines to keep)
+UNINSTALL=false
+ASSUME_YES=false
 
 require_value() { if [[ $# -lt 2 ]]; then echo "Error: $1 requires a value" >&2; exit 1; fi; }
 
@@ -141,6 +163,8 @@ while [[ $# -gt 0 ]]; do
         TRIM_LOG="1000"; shift
       fi
       ;;
+    --uninstall)    UNINSTALL=true;   shift ;;
+    --yes|-y)       ASSUME_YES=true;  shift ;;
     *)
       echo "Unknown option: $1" >&2
       echo "Run '$0 --help' for usage." >&2
@@ -148,6 +172,143 @@ while [[ $# -gt 0 ]]; do
       ;;
   esac
 done
+
+# ── Shared paths (used by both install and uninstall) ──────────────
+HOOKS_DIR="$HOME/.claude/hooks"
+CLAUDE_DIR="$HOME/.claude"
+CONFIG_FILE="$HOOKS_DIR/ntfy-config.env"
+HOOK_SCRIPT="$HOOKS_DIR/ntfy-notify.sh"
+SETTINGS_FILE="$CLAUDE_DIR/settings.json"
+CLAUDE_MD="$CLAUDE_DIR/CLAUDE.md"
+SENT_LOG="$HOOKS_DIR/ntfy-sent.log"
+ERR_LOG="$HOOKS_DIR/ntfy-errors.log"
+NTFY_BEGIN='# BEGIN NTFY HOOK'
+NTFY_END='# END NTFY HOOK'
+
+# Prompts are skipped when --yes/-y is set OR when stdin is not a TTY
+# (piped installs, CI, test suites that don't pass --yes).
+should_prompt() {
+  [[ "$ASSUME_YES" != "true" && -t 0 ]]
+}
+
+# Detect an existing install by looking for any artifact we would have written.
+is_installed() {
+  [[ -f "$CONFIG_FILE" ]] && return 0
+  [[ -f "$HOOK_SCRIPT" ]] && return 0
+  if [[ -f "$SETTINGS_FILE" ]] && grep -qF "ntfy-notify.sh" "$SETTINGS_FILE"; then
+    return 0
+  fi
+  if [[ -f "$CLAUDE_MD" ]] && grep -qF "$NTFY_BEGIN" "$CLAUDE_MD"; then
+    return 0
+  fi
+  return 1
+}
+
+# ── Uninstall routine ──────────────────────────────────────────────
+run_uninstall() {
+  echo "This will remove the claude-ntfy installation:"
+  echo "  • $CONFIG_FILE"
+  echo "  • $HOOK_SCRIPT"
+  echo "  • $SENT_LOG"
+  echo "  • $ERR_LOG"
+  echo "  • ntfy hook entries in $SETTINGS_FILE (other hooks preserved)"
+  echo "  • NTFY block in $CLAUDE_MD (rest of the file preserved)"
+  echo ""
+  if should_prompt; then
+    read -r -p "Continue? [y/N] " confirm
+    if [[ ! "$confirm" =~ ^[Yy]$ ]]; then
+      echo "Aborted."
+      exit 1
+    fi
+  fi
+
+  local removed_any=false
+  for f in "$CONFIG_FILE" "$HOOK_SCRIPT" "$SENT_LOG" "$ERR_LOG"; do
+    if [[ -f "$f" ]]; then
+      rm -f "$f" && echo "✓ Removed $f"
+      removed_any=true
+    fi
+  done
+
+  # Strip ntfy hook entries from settings.json (reuses is_ntfy_hook logic)
+  if [[ -f "$SETTINGS_FILE" ]]; then
+    python3 - "$SETTINGS_FILE" << 'PYEOF'
+import json, os, sys
+
+settings_file = sys.argv[1]
+try:
+    with open(settings_file, "r") as f:
+        settings = json.load(f)
+except (json.JSONDecodeError, OSError):
+    sys.exit(0)
+
+NTFY_REMINDER_SENTINEL = "claude-ntfy-reminder"
+NTFY_V1_REMINDER_MARKER = "End response with: <!-- NTFY:"
+NTFY_V12_REMINDER_MARKER = "Reminder for the notification hook"
+
+def is_ntfy(entry):
+    for h in entry.get("hooks", []):
+        cmd = h.get("command", "")
+        if cmd.endswith("ntfy-notify.sh"):
+            return True
+        if (NTFY_REMINDER_SENTINEL in cmd
+            or NTFY_V1_REMINDER_MARKER in cmd
+            or NTFY_V12_REMINDER_MARKER in cmd):
+            return True
+    return False
+
+hooks = settings.get("hooks", {})
+changed = False
+for event in list(hooks.keys()):
+    before = len(hooks[event])
+    hooks[event] = [e for e in hooks[event] if not is_ntfy(e)]
+    if len(hooks[event]) != before:
+        changed = True
+    if not hooks[event]:
+        del hooks[event]
+
+if not hooks and "hooks" in settings:
+    del settings["hooks"]
+    changed = True
+
+if changed:
+    with open(settings_file, "w") as f:
+        json.dump(settings, f, indent=2)
+        f.write("\n")
+    print(f"✓ Stripped ntfy hook entries from {settings_file}")
+PYEOF
+    removed_any=true
+  fi
+
+  # Remove NTFY block from CLAUDE.md
+  if [[ -f "$CLAUDE_MD" ]] && grep -qF "$NTFY_BEGIN" "$CLAUDE_MD"; then
+    if grep -qF "$NTFY_END" "$CLAUDE_MD"; then
+      sed "/$NTFY_BEGIN/,/$NTFY_END/d" "$CLAUDE_MD" > "$CLAUDE_MD.tmp" && mv "$CLAUDE_MD.tmp" "$CLAUDE_MD"
+    else
+      grep -vF "$NTFY_BEGIN" "$CLAUDE_MD" > "$CLAUDE_MD.tmp" && mv "$CLAUDE_MD.tmp" "$CLAUDE_MD"
+    fi
+    # Trim trailing blank lines left behind by the removal
+    python3 -c "import sys;p=sys.argv[1];c=open(p).read();open(p,'w').write(c.rstrip()+'\n')" "$CLAUDE_MD"
+    echo "✓ Removed NTFY block from $CLAUDE_MD"
+    removed_any=true
+  fi
+
+  # Best-effort cleanup of empty hooks dir
+  rmdir "$HOOKS_DIR" 2>/dev/null && echo "✓ Removed empty $HOOKS_DIR"
+
+  if [[ "$removed_any" == "true" ]]; then
+    echo ""
+    echo "Uninstall complete."
+  else
+    echo "Nothing to remove — claude-ntfy is not installed."
+  fi
+}
+
+# ── --uninstall mode (early exit, no --topic/--token required) ─────
+if [[ "$UNINSTALL" == "true" ]]; then
+  run_uninstall
+  exit 0
+fi
 
 # ── --trim-log mode (early exit, no setup required) ────────────────
 if [[ -n "$TRIM_LOG" ]]; then
@@ -194,22 +355,59 @@ for weak in $WEAK_TOPICS; do
   fi
 done
 
-# Check that the topic contains at least one digit or mixed separators (some entropy)
+# Check that the topic contains at least one digit or mixed separators (some entropy).
+# Weak-topic is a security concern — the default when we can't ask the user (non-TTY,
+# no --yes) is to ABORT, not silently proceed. Only --yes or an interactive "y" answer
+# allows a weak topic to pass through.
 if ! [[ "$TOPIC" =~ [0-9] ]] && ! [[ "$TOPIC" =~ [-_].+[-_] ]]; then
   echo "Warning: Your topic '$TOPIC' contains no digits and looks simple." >&2
   echo "         Anyone who guesses it can read your notifications." >&2
-  read -r -p "         Continue anyway? [y/N] " confirm
-  if [[ ! "$confirm" =~ ^[Yy]$ ]]; then
-    echo "Aborted. Choose a harder-to-guess topic (e.g. add random characters)." >&2
+  if [[ "$ASSUME_YES" == "true" ]]; then
+    : # explicit opt-in — proceed
+  elif [[ -t 0 ]]; then
+    read -r -p "         Continue anyway? [y/N] " confirm
+    if [[ ! "$confirm" =~ ^[Yy]$ ]]; then
+      echo "Aborted. Choose a harder-to-guess topic (e.g. add random characters)." >&2
+      exit 1
+    fi
+  else
+    echo "Aborted. Pass --yes to override, or choose a harder-to-guess topic." >&2
     exit 1
   fi
 fi
 
-HOOKS_DIR="$HOME/.claude/hooks"
-CLAUDE_DIR="$HOME/.claude"
-CONFIG_FILE="$HOOKS_DIR/ntfy-config.env"
-HOOK_SCRIPT="$HOOKS_DIR/ntfy-notify.sh"
-SETTINGS_FILE="$CLAUDE_DIR/settings.json"
+# ── Install / re-install prompt ────────────────────────────────────
+# Fresh install: show a short "here's what I'll do" summary.
+# Existing install: ask the user whether to update, uninstall, or cancel.
+if should_prompt; then
+  if is_installed; then
+    echo "claude-ntfy appears to be already installed in $CLAUDE_DIR."
+    echo ""
+    echo "What would you like to do?"
+    echo "  [U]pdate     Re-run installer with new settings (default)"
+    echo "  [x] Uninstall  Remove all files and hook entries"
+    echo "  [c] Cancel     Do nothing"
+    read -r -p "Choice [U/x/c]: " choice
+    case "$choice" in
+      x|X)         run_uninstall; exit 0 ;;
+      c|C)         echo "Aborted."; exit 0 ;;
+      u|U|"")      ;;  # proceed with update
+      *)           echo "Unrecognised choice '$choice' — aborting." >&2; exit 1 ;;
+    esac
+  else
+    echo "This installer will:"
+    echo "  1. Write $CONFIG_FILE (chmod 600, holds your topic + token)"
+    echo "  2. Write $HOOK_SCRIPT (the notification dispatcher)"
+    echo "  3. Merge hook entries into $SETTINGS_FILE (preserves existing hooks)"
+    echo "  4. Append NTFY marker instructions to $CLAUDE_MD"
+    echo ""
+    read -r -p "Continue? [Y/n] " confirm
+    if [[ "$confirm" =~ ^[Nn]$ ]]; then
+      echo "Aborted."
+      exit 0
+    fi
+  fi
+fi
 
 mkdir -p "$HOOKS_DIR"
 
@@ -849,7 +1047,7 @@ if [[ -f "$CLAUDE_MD" ]]; then
       grep -vF "$NTFY_BEGIN" "$CLAUDE_MD" > "$CLAUDE_MD.tmp" && mv "$CLAUDE_MD.tmp" "$CLAUDE_MD"
     fi
     # Trim trailing blank lines to prevent accumulation on repeated runs
-    python3 -c "import sys;p=sys.argv[1];open(p,'w').write(open(p).read().rstrip()+'\n')" "$CLAUDE_MD"
+    python3 -c "import sys;p=sys.argv[1];c=open(p).read();open(p,'w').write(c.rstrip()+'\n')" "$CLAUDE_MD"
     printf '\n%s\n' "$NTFY_BLOCK" >> "$CLAUDE_MD"
     echo "✓ Updated NTFY instruction in $CLAUDE_MD"
   else

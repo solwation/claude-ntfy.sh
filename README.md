@@ -45,8 +45,25 @@ That's it. The script installs everything into `~/.claude/` and is fully idempot
 | `--idle` | Enable idle/waiting-for-input notifications | off |
 | `--no-permission` | Disable permission-request notifications | — |
 | `--no-remind` | Disable the per-turn NTFY marker reminder | — |
+| `--uninstall` | Remove everything the installer wrote (files, hook entries, CLAUDE.md block) | — |
+| `--yes`, `-y` | Skip all interactive confirmation prompts (also skipped when stdin isn't a TTY) | — |
 | `--version` | Show version number | — |
 | `--history` | Show full release history | — |
+
+### Interactive prompts
+
+- **First install** — the installer shows a short summary of the four files it will write/modify and asks before proceeding.
+- **Re-install** — if an existing install is detected, the installer asks whether to *update*, *uninstall*, or *cancel* instead of silently overwriting.
+- Pass `--yes` (or pipe input / run without a TTY) to skip these prompts, e.g. in CI.
+
+### Uninstalling
+
+```bash
+bash setup-claude-ntfy.sh --uninstall          # interactive (asks for confirmation)
+bash setup-claude-ntfy.sh --uninstall --yes    # non-interactive
+```
+
+Uninstall removes `~/.claude/hooks/ntfy-*`, strips ntfy hook entries from `~/.claude/settings.json` (other hooks are preserved), and deletes the `# BEGIN NTFY HOOK` … `# END NTFY HOOK` block from `~/.claude/CLAUDE.md`.
 
 ## How it works
 

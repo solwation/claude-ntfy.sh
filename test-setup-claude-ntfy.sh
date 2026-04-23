@@ -105,9 +105,12 @@ cleanup() {
 }
 trap cleanup EXIT
 
-# Run setup script with HOME redirected to sandbox
+# Run setup script with HOME redirected to sandbox.
+# --yes suppresses the install/re-install/uninstall prompts so tests don't hang
+# when run from an interactive terminal. Stdin is also redirected from
+# /dev/null as a belt-and-braces guard.
 run_setup() {
-  HOME="$FAKE_HOME" bash "$SETUP_SCRIPT" "$@" 2>&1
+  HOME="$FAKE_HOME" bash "$SETUP_SCRIPT" --yes "$@" </dev/null 2>&1
 }
 
 # ════════════════════════════════════════════════════════════════════
@@ -1621,6 +1624,140 @@ set +e
 HOME="$FAKE_HOME" bash "$SETUP_SCRIPT" --trim-log 100 >/dev/null 2>&1; code=$?
 set -e
 assert_exit_code "--trim-log alone exits 0" "0" "$code"
+
+# ════════════════════════════════════════════════════════════════════
+# PART 22: --uninstall FLAG
+# ════════════════════════════════════════════════════════════════════
+section "--uninstall: removes all installed artifacts"
+
+FAKE_HOME="$SANDBOX/home_uninstall"
+mkdir -p "$FAKE_HOME"
+
+# Fresh install first
+run_setup --topic uninstall-topic-7q3 --token tk_uninst >/dev/null
+
+# Pre-populate a sent-log line so we verify it gets removed too
+echo '{"ts":"2026-04-23T00:00:00","title":"test"}' >> "$FAKE_HOME/.claude/hooks/ntfy-sent.log"
+
+# Sanity: install artifacts present
+assert_file_exists "pre-uninstall: config exists" "$FAKE_HOME/.claude/hooks/ntfy-config.env"
+assert_file_exists "pre-uninstall: hook script exists" "$FAKE_HOME/.claude/hooks/ntfy-notify.sh"
+assert_file_exists "pre-uninstall: sent-log exists" "$FAKE_HOME/.claude/hooks/ntfy-sent.log"
+
+# Run --uninstall --yes
+output=$(HOME="$FAKE_HOME" bash "$SETUP_SCRIPT" --uninstall --yes </dev/null 2>&1); code=$?
+assert_exit_code "--uninstall --yes exits 0" "0" "$code"
+assert_contains "reports removal summary" "$output" "Uninstall complete"
+
+# Files gone
+assert_file_not_exists "config removed" "$FAKE_HOME/.claude/hooks/ntfy-config.env"
+assert_file_not_exists "hook script removed" "$FAKE_HOME/.claude/hooks/ntfy-notify.sh"
+assert_file_not_exists "sent-log removed" "$FAKE_HOME/.claude/hooks/ntfy-sent.log"
+
+# settings.json no longer mentions ntfy-notify.sh
+if [[ -f "$FAKE_HOME/.claude/settings.json" ]]; then
+  settings_content=$(cat "$FAKE_HOME/.claude/settings.json")
+  assert_not_contains "settings.json has no ntfy entry" "$settings_content" "ntfy-notify.sh"
+  assert_not_contains "settings.json has no reminder sentinel" "$settings_content" "claude-ntfy-reminder"
+fi
+
+# CLAUDE.md NTFY block removed
+claude_md=$(cat "$FAKE_HOME/.claude/CLAUDE.md")
+assert_not_contains "CLAUDE.md has no BEGIN marker" "$claude_md" "# BEGIN NTFY HOOK"
+assert_not_contains "CLAUDE.md has no END marker" "$claude_md" "# END NTFY HOOK"
+
+# --uninstall does not require --topic/--token
+set +e
+HOME="$FAKE_HOME" bash "$SETUP_SCRIPT" --uninstall --yes </dev/null >/dev/null 2>&1; code=$?
+set -e
+assert_exit_code "--uninstall alone exits 0" "0" "$code"
+
+# Fresh home (nothing installed) → should be a no-op, not an error
+FAKE_HOME="$SANDBOX/home_uninstall_empty"
+mkdir -p "$FAKE_HOME"
+output=$(HOME="$FAKE_HOME" bash "$SETUP_SCRIPT" --uninstall --yes </dev/null 2>&1); code=$?
+assert_exit_code "--uninstall on fresh home exits 0" "0" "$code"
+assert_contains "fresh home reports nothing to remove" "$output" "not installed"
+
+# ════════════════════════════════════════════════════════════════════
+# PART 23: --uninstall preserves unrelated hooks and CLAUDE.md content
+# ════════════════════════════════════════════════════════════════════
+section "--uninstall: preserves unrelated settings and CLAUDE.md content"
+
+FAKE_HOME="$SANDBOX/home_uninstall_merge"
+mkdir -p "$FAKE_HOME/.claude"
+
+# Pre-populate settings.json with an unrelated hook
+cat > "$FAKE_HOME/.claude/settings.json" << 'EOF'
+{
+  "apiProvider": "anthropic",
+  "hooks": {
+    "Stop": [
+      {
+        "hooks": [
+          { "type": "command", "command": "/usr/bin/my-other-hook.sh", "timeout": 10 }
+        ]
+      }
+    ]
+  }
+}
+EOF
+
+# Pre-populate CLAUDE.md with user content
+cat > "$FAKE_HOME/.claude/CLAUDE.md" << 'EOF'
+# My Instructions
+
+These are my personal Claude instructions.
+EOF
+
+# Install
+run_setup --topic unmerge-topic-9j2 --token tk_unmerge >/dev/null
+
+# Uninstall
+HOME="$FAKE_HOME" bash "$SETUP_SCRIPT" --uninstall --yes </dev/null >/dev/null 2>&1
+
+# Unrelated hook preserved
+settings_content=$(cat "$FAKE_HOME/.claude/settings.json")
+assert_contains "preserves unrelated hook after uninstall" "$settings_content" "my-other-hook.sh"
+assert_contains "preserves apiProvider after uninstall" "$settings_content" "apiProvider"
+assert_not_contains "drops ntfy entry on uninstall" "$settings_content" "ntfy-notify.sh"
+
+# User's CLAUDE.md content preserved
+claude_md=$(cat "$FAKE_HOME/.claude/CLAUDE.md")
+assert_contains "preserves user CLAUDE.md heading" "$claude_md" "My Instructions"
+assert_contains "preserves user CLAUDE.md body" "$claude_md" "personal Claude instructions"
+assert_not_contains "NTFY block removed from CLAUDE.md" "$claude_md" "# BEGIN NTFY HOOK"
+
+# ════════════════════════════════════════════════════════════════════
+# PART 24: --uninstall cleanly removes reminder entry too
+# ════════════════════════════════════════════════════════════════════
+section "--uninstall: strips reminder hook entry"
+
+FAKE_HOME="$SANDBOX/home_uninstall_reminder"
+mkdir -p "$FAKE_HOME"
+
+run_setup --topic reminder-topic-5k8 --token tk_reminder >/dev/null
+
+# Confirm reminder sentinel is present
+settings_content=$(cat "$FAKE_HOME/.claude/settings.json")
+assert_contains "pre-uninstall: reminder sentinel present" "$settings_content" "claude-ntfy-reminder"
+
+HOME="$FAKE_HOME" bash "$SETUP_SCRIPT" --uninstall --yes </dev/null >/dev/null 2>&1
+
+if [[ -f "$FAKE_HOME/.claude/settings.json" ]]; then
+  settings_content=$(cat "$FAKE_HOME/.claude/settings.json")
+  assert_not_contains "reminder sentinel removed" "$settings_content" "claude-ntfy-reminder"
+  assert_not_contains "UserPromptSubmit ntfy entry removed" "$settings_content" "ntfy-notify.sh"
+fi
+
+# ════════════════════════════════════════════════════════════════════
+# PART 25: --uninstall flag shows up in --help
+# ════════════════════════════════════════════════════════════════════
+section "--help lists new flags"
+
+output=$(HOME="$FAKE_HOME" bash "$SETUP_SCRIPT" --help 2>&1)
+assert_contains "--help lists --uninstall" "$output" "--uninstall"
+assert_contains "--help lists --yes" "$output" "--yes"
 
 # ════════════════════════════════════════════════════════════════════
 # SUMMARY

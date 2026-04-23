@@ -9,13 +9,14 @@ Single bash script (`setup-claude-ntfy.sh`) that installs Claude Code hooks for 
 ## Usage
 
 ```bash
-bash setup-claude-ntfy.sh --topic "my-topic" --token "tk_xxx" [--threshold 30] [--server "https://ntfy.sh"] [--idle] [--no-permission] [--no-remind]
+bash setup-claude-ntfy.sh --topic "my-topic" --token "tk_xxx" [--threshold 30] [--server "https://ntfy.sh"] [--idle] [--no-permission] [--no-remind] [--yes]
+bash setup-claude-ntfy.sh --uninstall [--yes]    # remove everything the installer wrote
 bash setup-claude-ntfy.sh --version
 bash setup-claude-ntfy.sh --history
-bash setup-claude-ntfy.sh --trim-log [N]   # one-shot: trim ~/.claude/hooks/ntfy-sent.log to last N (default 1000)
+bash setup-claude-ntfy.sh --trim-log [N]         # one-shot: trim ~/.claude/hooks/ntfy-sent.log to last N (default 1000)
 ```
 
-`--threshold` defaults to 30 seconds; `--server` defaults to `https://ntfy.sh`.
+`--threshold` defaults to 30 seconds; `--server` defaults to `https://ntfy.sh`. `--yes`/`-y` skips interactive prompts (also auto-skipped when stdin is not a TTY — tests, CI, piped installs).
 
 ## Files written
 
@@ -65,6 +66,8 @@ The script performs four operations in sequence:
 - Notification (idle_prompt) hook is disabled by default — it fires redundantly after Stop events. Enable with `--idle`.
 - UserPromptSubmit reminder hook is enabled by default — injects an NTFY marker reminder via `hookSpecificOutput.additionalContext` JSON (more reliably ingested than plain echo) each turn to prevent Claude from forgetting in long sessions. Disable with `--no-remind`.
 - The script is idempotent and safe to run multiple times.
+- **Interactive install/re-install flow**: on a fresh install the script prints the four files it will write/modify and asks `Continue? [Y/n]`. On a re-run (detected via presence of `ntfy-config.env`, `ntfy-notify.sh`, an ntfy entry in `settings.json`, or the NTFY block in `CLAUDE.md`) it prompts `[U]pdate / [x] Uninstall / [c] Cancel` instead of silently overwriting. Prompts are skipped when `--yes`/`-y` is passed or when stdin is not a TTY (so test suites and piped installs still work).
+- **`--uninstall` flag**: removes `ntfy-config.env`, `ntfy-notify.sh`, `ntfy-sent.log`, `ntfy-errors.log`; strips ntfy hook entries from `settings.json` (reuses the `is_ntfy_hook` sentinel logic so reminder entries are caught too); deletes the `# BEGIN NTFY HOOK` … `# END NTFY HOOK` block from `CLAUDE.md`; attempts to `rmdir` an empty `hooks/` dir. Non-ntfy hooks and unrelated settings are preserved.
 - Topic validation rejects short (<10 chars), common/obvious, and low-entropy names with a blocklist + entropy check. Weak-but-long topics get an interactive warning prompt.
 - Notification text is auto-capitalized: the first letter of both NTFY marker parts (task and outcome) and fallback user messages are uppercased before sending.
 

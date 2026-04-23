@@ -43,12 +43,14 @@ expect_pass() {
   local topic="$1"
   local desc="$2"
 
-  # Use a temp HOME so we don't modify real ~/.claude
+  # Use a temp HOME so we don't modify real ~/.claude.
+  # --yes + </dev/null bypasses the install/re-install confirmation prompt so
+  # the test doesn't hang when run from an interactive terminal.
   local tmp_home
   tmp_home=$(mktemp -d)
   mkdir -p "$tmp_home/.claude/hooks"
 
-  output=$(HOME="$tmp_home" bash "$SETUP_SCRIPT" --topic "$topic" --token "$TOKEN" 2>&1) && rc=0 || rc=$?
+  output=$(HOME="$tmp_home" bash "$SETUP_SCRIPT" --yes --topic "$topic" --token "$TOKEN" </dev/null 2>&1) && rc=0 || rc=$?
 
   rm -rf "$tmp_home"
 
